@@ -69,6 +69,16 @@ void text_extent(Tab *t, const char *s, int size, int flags, int width, int *out
     pango_layout_get_pixel_size(l, out, out + 1);
     g_object_unref(l);
 }
+static void rounded_path(cairo_t *c, int x, int y, int b, int h, int radius)
+{
+    double r = CLAMP(radius, 0, MIN(b, h) * .5);
+    cairo_new_sub_path(c);
+    cairo_arc(c, x + b - r, y + r, r, -G_PI_2, 0);
+    cairo_arc(c, x + b - r, y + h - r, r, 0, G_PI_2);
+    cairo_arc(c, x + r, y + h - r, r, G_PI_2, G_PI);
+    cairo_arc(c, x + r, y + r, r, G_PI, 3 * G_PI_2);
+    cairo_close_path(c);
+}
 static gboolean layer_draw(GtkWidget *w, cairo_t *c, Layer *l)
 {
     double x1, y1, x2, y2;
@@ -88,13 +98,7 @@ static gboolean layer_draw(GtkWidget *w, cairo_t *c, Layer *l)
         GdkRGBA color;
         if (*p->bg && gdk_rgba_parse(&color, p->bg))
         {
-            double r = CLAMP(p->radius, 0, MIN(b, h) * .5);
-            cairo_new_sub_path(c);
-            cairo_arc(c, x + b - r, y + r, r, -G_PI_2, 0);
-            cairo_arc(c, x + b - r, y + h - r, r, 0, G_PI_2);
-            cairo_arc(c, x + r, y + h - r, r, G_PI_2, G_PI);
-            cairo_arc(c, x + r, y + r, r, G_PI, 3 * G_PI_2);
-            cairo_close_path(c);
+            rounded_path(c, x, y, b, h, p->radius);
             gdk_cairo_set_source_rgba(c, &color);
             cairo_fill(c);
         }
@@ -102,6 +106,11 @@ static gboolean layer_draw(GtkWidget *w, cairo_t *c, Layer *l)
         {
             double iw = gdk_pixbuf_get_width(e->image), ih = gdk_pixbuf_get_height(e->image), k = MIN(b / iw, h / ih);
             cairo_save(c);
+            if (p->radius > 0)
+            {
+                rounded_path(c, x, y, b, h, p->radius);
+                cairo_clip(c);
+            }
             cairo_translate(c, x + (b - iw * k) / 2, y + (h - ih * k) / 2);
             cairo_scale(c, k, k);
             gdk_cairo_set_source_pixbuf(c, e->image, 0, 0);
@@ -215,7 +224,7 @@ void scene_open(Tab *t, int w, int h)
     gtk_widget_hide(old);
     t->last_width = w;
     t->last_height = h;
-    t->image_count = 0;
+    t->image_count = t->vectors = 0;
     push_layer(t, 0, 0, w, h);
 }
 void scene_close(Tab *t)
@@ -264,7 +273,15 @@ void scene_item(Tab *t, const Paint *p)
         t->fields = g_list_append(t->fields, f);
         return;
     }
-    if (!*p->text && !*p->bg && !p->id && !*p->url)
+    if (kind == 5)
+    {
+        char *url = resolve(t, p->hint);
+        if (*p->hint && url && http(url))
+            video_widget(t, l->layout, url, p->x, p->y, p->w, p->h);
+        g_free(url);
+        return;
+    }
+    if (kind != 4 && !*p->text && !*p->bg && !p->id && !*p->url)
         return;
     Element *e = g_new0(Element, 1);
     e->p = *p;
@@ -274,6 +291,27 @@ void scene_item(Tab *t, const Paint *p)
     e->p.url = g_strdup(p->url);
     e->p.hint = NULL;
     g_ptr_array_add(l->items, e);
+    if (kind == 4 && images && t->vectors < 64)
+    {
+        GdkPixbufLoader *loader = gdk_pixbuf_loader_new_with_type("svg", NULL);
+        if (loader)
+        {
+            gdk_pixbuf_loader_set_size(loader, MIN(1024, p->w), MIN(1024, p->h));
+            char **split = g_strsplit(p->hint, "currentColor", -1);
+            char *svg = g_strjoinv(strlen(p->fg) < 64 ? p->fg : "black", split);
+            gboolean valid = gdk_pixbuf_loader_write(loader, (guint8 *)svg, strlen(svg), NULL);
+            if (gdk_pixbuf_loader_close(loader, NULL) && valid)
+            {
+                GdkPixbuf *pix = gdk_pixbuf_loader_get_pixbuf(loader);
+                if (pix)
+                    e->image = g_object_ref(pix);
+            }
+            g_strfreev(split);
+            g_free(svg);
+            g_object_unref(loader);
+            t->vectors++;
+        }
+    }
     if (kind == 3 && images && t->image_count < 12)
     {
         char *u = resolve(t, p->url);
@@ -321,10 +359,12 @@ static gboolean resize_scene(gpointer data)
     t->cancel = g_cancellable_new();
     g_list_free(t->fields);
     t->fields = NULL;
+    video_detach(t);
     gtk_widget_destroy(t->scene);
     t->scene = NULL;
     gtk_text_view_set_buffer(GTK_TEXT_VIEW(t->view), NULL);
     page_reflow(t->page, t);
+    video_prune(t);
     if (t->scene)
     {
         adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(t->scene));

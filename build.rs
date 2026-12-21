@@ -1,10 +1,12 @@
 use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=ui.c");
+    println!("cargo:rerun-if-changed=socket.h");
     println!("cargo:rerun-if-changed=panels.h");
     println!("cargo:rerun-if-changed=blocks.h");
     println!("cargo:rerun-if-changed=scene.h");
     println!("cargo:rerun-if-changed=chrome.css");
+    println!("cargo:rerun-if-changed=media.h");
     let out = std::env::var("OUT_DIR").unwrap();
     let web = std::env::var_os("CARGO_FEATURE_WEBKIT").is_some();
     let flags = Command::new("pkg-config")
@@ -13,6 +15,7 @@ fn main() {
             "--libs",
             if web { "webkit2gtk-4.1" } else { "gtk+-3.0" },
             "libcurl",
+            "gstreamer-app-1.0",
         ])
         .output()
         .unwrap();

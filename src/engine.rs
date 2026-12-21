@@ -35,6 +35,8 @@ fn request(path: &str, method: &str, data: &str) -> Option<(u32, String)> {
         h.reset();
         h.url(url.as_str()).ok()?;
         h.cookie_file("").ok()?;
+        crate::profile::load(&n.base, h);
+        let before = crate::profile::current(h);
         h.timeout(Duration::from_secs(4)).ok()?;
         h.accept_encoding("").ok()?;
         match method {
@@ -67,6 +69,7 @@ fn request(path: &str, method: &str, data: &str) -> Option<(u32, String)> {
             .ok()?;
             tr.perform().ok()?;
         }
+        crate::profile::save(&n.base, &before, crate::profile::current(h));
         let status = h.response_code().ok()?;
         n.logs.push(format!(
             "{method} {}  {status}  {} B",
@@ -75,6 +78,17 @@ fn request(path: &str, method: &str, data: &str) -> Option<(u32, String)> {
         ));
         Some((status, String::from_utf8_lossy(&bytes).into_owned()))
     })
+}
+fn cookie(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    let value = args
+        .first()
+        .and_then(|v| v.as_string())
+        .map(|s| s.to_std_string_escaped());
+    let result = NET.with_borrow_mut(|n| {
+        let n = n.as_mut().unwrap();
+        crate::profile::document(&n.base, &mut n.http, value)
+    });
+    Ok(JsString::from(result).into())
 }
 fn native(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     let a = args
@@ -113,10 +127,7 @@ fn tree(e: ElementRef, parent: usize, rows: &mut Vec<V>, depth: usize) {
         return;
     }
     let tag = e.value().name();
-    if matches!(
-        tag,
-        "script" | "style" | "svg" | "iframe" | "template" | "noscript"
-    ) {
+    if matches!(tag, "script" | "style" | "iframe" | "template" | "noscript") {
         return;
     }
     let attrs = e
@@ -225,6 +236,7 @@ fn initialize(url: &Url, src: &str, c: &mut Context) -> (String, Vec<String>) {
     }
     let loc = json!({"href":url.as_str(),"origin":url.origin().ascii_serialization(),"pathname":url.path(),"search":url.query().unwrap_or("")});
     eval(c, include_str!("dom.js")).unwrap();
+    eval(c, include_str!("graphics.js")).unwrap();
     eval(
         c,
         &format!(
@@ -238,7 +250,7 @@ fn initialize(url: &Url, src: &str, c: &mut Context) -> (String, Vec<String>) {
             logs.push(format!("{label} · {err}"))
         }
     }
-    if let Err(e)=eval(c,"document.dispatchEvent(new Event('DOMContentLoaded'));winEvents.dispatchEvent(new Event('load'));timers.splice(0).forEach(f=>f())"){logs.push(e)}
+    if let Err(e)=eval(c,"document.dispatchEvent(new Event('DOMContentLoaded'));winEvents.dispatchEvent(new Event('load'))"){logs.push(e)}
     (css, logs)
 }
 fn limit(resource: libc::__rlimit_resource_t, value: u64) {
@@ -270,9 +282,18 @@ pub fn worker() {
         NativeFunction::from_fn_ptr(native),
     )
     .unwrap();
+    c.register_global_builtin_callable(
+        JsString::from("__cookie"),
+        1,
+        NativeFunction::from_fn_ptr(cookie),
+    )
+    .unwrap();
     let mut css = String::new();
     let mut dark = false;
     let mut viewport = 1060;
+    let mut socket = crate::ws::Socket::default();
+    let mut previous = V::Null;
+    let mut previous_title = V::Null;
     let mut stream = crate::stream::Stream::default();
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         unsafe {
@@ -302,13 +323,22 @@ pub fn worker() {
                 n.left = 12
             });
             let script = if cmd["id"] == 0 {
-                format!("streamEvents({})", json!(stream.drain()))
+                format!(
+                    "streamEvents({});socketEvents({});runTimers()",
+                    json!(stream.drain()),
+                    json!(socket.drain())
+                )
             } else {
                 format!("action({},{})", cmd["id"], cmd["fields"])
             };
             if let Err(e) = eval(&mut c, &script) {
                 logs.push(e)
             }
+        }
+        let socket_spec:V=eval(&mut c,"JSON.stringify(liveSocket?[liveSocket.serial,liveSocket.url,liveSocket.out.splice(0)]:[])").ok().and_then(|s|serde_json::from_str(&s).ok()).unwrap_or_default();
+        if !NET.with_borrow(|n| socket.update(&n.as_ref().unwrap().base, &socket_spec)) {
+            logs.push("WebSocket: соединение отклонено".into());
+            let _=eval(&mut c,"if(liveSocket)socketEvents([[liveSocket.serial,'error'],[liveSocket.serial,'close']])");
         }
         let spec: V = eval(
             &mut c,
@@ -333,7 +363,17 @@ pub fn worker() {
             .as_array_mut()
             .unwrap()
             .extend(logs.into_iter().map(V::String));
-        super::css::apply(&mut snapshot[1], &css, dark, viewport);
+        if cmd["id"] == 0
+            && snapshot[0] == previous_title
+            && snapshot[1] == previous
+            && snapshot[2] == json!([])
+        {
+            snapshot[1] = V::Null;
+        } else {
+            previous_title = snapshot[0].clone();
+            previous = snapshot[1].clone();
+            super::css::apply(&mut snapshot[1], &css, dark, viewport);
+        }
         if std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{snapshot}\n")).is_err()
         {
             break;

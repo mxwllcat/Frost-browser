@@ -1,5 +1,7 @@
+#include "socket.h"
 #include <curl/curl.h>
 #include <glib-unix.h>
+#include <glib/gstdio.h>
 #include <sys/socket.h>
 extern int page_socket(void *);
 #include <gtk/gtk.h>
@@ -18,7 +20,7 @@ typedef struct
     GtkWidget *box, *label, *view, *scene;
     struct Layer *layer;
     int image_count;
-    guint resize_timer, watch, queued;
+    guint resize_timer, watch, queued, tick;
     gboolean streaming;
     int last_width, last_height;
     char *url, *status;
@@ -29,7 +31,8 @@ typedef struct
     GCancellable *cancel;
     GHashTable *tags;
     void *page;
-    GList *fields;
+    GList *fields, *videos;
+    int vectors;
     unsigned action;
 } Tab;
 static GtkWidget *win, *book, *entry, *mode, *info, *sleep_btn;
@@ -258,6 +261,7 @@ typedef struct
 static void release_job(Job *j)
 {
     g_free(j->url);
+    g_clear_object(&j->mark);
     g_byte_array_unref(j->data);
     page_free(j->page);
     g_free(j);
@@ -269,6 +273,12 @@ static size_t receive(char *p, size_t a, size_t b, void *ctx)
         return 0;
     g_byte_array_append(j->data, (guint8 *)p, a * b);
     return a * b;
+}
+extern void *profile_read(const char *, CURL *);
+extern void profile_write(const char *, void *, const char *);
+void import_cookie(CURL *h, const char *line)
+{
+    curl_easy_setopt(h, CURLOPT_COOKIELIST, line);
 }
 static void fetch(GTask *task, gpointer src, gpointer data, GCancellable *c)
 {
@@ -295,7 +305,17 @@ static void fetch(GTask *task, gpointer src, gpointer data, GCancellable *c)
     curl_easy_setopt(h, CURLOPT_WRITEDATA, j);
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, j->error);
     curl_easy_setopt(h, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(h, CURLOPT_COOKIEFILE, "");
+    void *jar = profile_read(j->url, h);
     CURLcode result = curl_easy_perform(h);
+    struct curl_slist *cookies = NULL;
+    curl_easy_getinfo(h, CURLINFO_COOKIELIST, &cookies);
+    GString *lines = g_string_new(NULL);
+    for (struct curl_slist *i = cookies; i; i = i->next)
+        g_string_append_printf(lines, "%s\n", i->data);
+    profile_write(j->url, jar, lines->str);
+    g_string_free(lines, TRUE);
+    curl_slist_free_all(cookies);
     char *url = NULL;
     curl_easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &url);
     if (url)
@@ -321,19 +341,32 @@ static void activate_control(GtkWidget *, Tab *);
 static void item(GtkWidget *, const char *, int, const char *);
 static gboolean context_menu(GtkWidget *, GdkEventButton *, Tab *);
 static void add_tab(void);
+#include "media.h"
 #include "scene.h"
 static void run_action(Tab *, unsigned);
 static gboolean wake_page(gint fd, GIOCondition cond, gpointer data)
 {
     Tab *t = data;
     t->watch = 0;
-    char byte;
-    if ((cond & G_IO_IN) && recv(fd, &byte, 1, MSG_DONTWAIT) == 1)
+    char byte[128];
+    if ((cond & G_IO_IN) && recv(fd, byte, sizeof byte, MSG_DONTWAIT) > 0)
         run_action(t, 0);
+    return G_SOURCE_REMOVE;
+}
+extern unsigned page_delay(void *);
+extern int page_idle(void *);
+static gboolean tick_page(gpointer data)
+{
+    Tab *t = data;
+    t->tick = 0;
+    run_action(t, 0);
     return G_SOURCE_REMOVE;
 }
 static void watch_page(Tab *t)
 {
+    guint ms = page_delay(t->page);
+    if (ms)
+        t->tick = g_timeout_add(MAX(ms, t == active ? 16u : 1000u), tick_page, t);
     t->watch = g_unix_fd_add(page_socket(t->page), G_IO_IN | G_IO_HUP | G_IO_ERR, wake_page, t);
 }
 
@@ -347,6 +380,8 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
     GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(t->view));
     if (j->mark)
     {
+        if (gtk_text_mark_get_buffer(j->mark) != b)
+            return;
         if (ok)
         {
             GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
@@ -375,6 +410,20 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
         return;
     }
     gboolean live = t->streaming;
+    if (live && ok && page_idle(j->page))
+    {
+        t->streaming = FALSE;
+        t->page = j->page;
+        j->page = NULL;
+        watch_page(t);
+        if (t->queued)
+        {
+            unsigned id = t->queued;
+            t->queued = 0;
+            run_action(t, id);
+        }
+        return;
+    }
     GHashTable *values = NULL;
     gpointer focus = NULL;
     int pos = 0, anchor = 0;
@@ -401,6 +450,7 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
     t->fields = NULL;
     if (t->scene)
     {
+        video_detach(t);
         gtk_widget_destroy(t->scene);
         t->scene = NULL;
         GtkWidget *scroll = gtk_widget_get_parent(t->view);
@@ -427,6 +477,7 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
         t->page = j->page;
         j->page = NULL;
         page_draw(t->page, t);
+        video_prune(t);
         watch_page(t);
         if (live)
         {
@@ -469,6 +520,7 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
         t->page = j->page;
         j->page = NULL;
         page_draw(t->page, t);
+        video_prune(t);
         watch_page(t);
     }
     else if (j->data->len)
@@ -495,7 +547,7 @@ static void request(Tab *t, const char *u, GtkTextMark *m)
     if (j->viewport < 100)
         j->viewport = 1060;
     j->url = g_strdup(u);
-    j->mark = m;
+    j->mark = m ? g_object_ref(m) : NULL;
     if (!m && t->page)
     {
         j->page = t->page;
@@ -519,6 +571,11 @@ static void activate_control(GtkWidget *w, Tab *t)
 }
 static void run_action(Tab *t, unsigned id)
 {
+    if (t->tick)
+    {
+        g_source_remove(t->tick);
+        t->tick = 0;
+    }
     if (t->watch)
     {
         g_source_remove(t->watch);
@@ -671,6 +728,11 @@ static void discard(Tab *t)
         g_source_remove(t->resize_timer);
         t->resize_timer = 0;
     }
+    if (t->tick)
+    {
+        g_source_remove(t->tick);
+        t->tick = 0;
+    }
     if (t->watch)
         g_source_remove(t->watch);
     t->watch = t->queued = t->streaming = 0;
@@ -683,6 +745,8 @@ static void discard(Tab *t)
         g_cancellable_cancel(t->cancel);
         g_clear_object(&t->cancel);
     }
+    g_list_free_full(t->videos, g_object_unref);
+    t->videos = NULL;
     if (t->view)
         g_signal_handlers_disconnect_by_data(t->view, t);
     t->view = NULL;
@@ -841,6 +905,60 @@ static void switched(GtkNotebook *n, GtkWidget *w, guint i, gpointer data)
         load(t);
     sync_bar();
 }
+static GtkWidget *plus;
+static gboolean plus_draw(GtkWidget *w, cairo_t *cr, gpointer data)
+{
+    double h = gtk_widget_get_allocated_height(w), y = (h - 17) / 2.;
+    gboolean hover = gtk_widget_get_state_flags(w) & GTK_STATE_FLAG_PRELIGHT;
+    cairo_move_to(cr, 2, y + .5);
+    cairo_line_to(cr, 26, y + .5);
+    cairo_line_to(cr, 33, y + 16.5);
+    cairo_line_to(cr, 9, y + 16.5);
+    cairo_close_path(cr);
+    cairo_pattern_t *fill = cairo_pattern_create_linear(0, y, 0, y + 17);
+    cairo_pattern_add_color_stop_rgb(fill, 0, hover ? 1 : .77, hover ? 1 : .87, 1);
+    cairo_pattern_add_color_stop_rgb(fill, 1, hover ? .73 : .45, hover ? .86 : .64, .9);
+    cairo_set_source(cr, fill);
+    cairo_fill_preserve(cr);
+    cairo_pattern_destroy(fill);
+    cairo_set_line_width(cr, 1);
+    cairo_set_source_rgb(cr, .21, .38, .65);
+    cairo_stroke(cr);
+    cairo_set_source_rgb(cr, .1, .24, .45);
+    cairo_set_line_width(cr, 1.6);
+    cairo_move_to(cr, 14, y + 8.5);
+    cairo_line_to(cr, 22, y + 8.5);
+    cairo_move_to(cr, 18, y + 4.5);
+    cairo_line_to(cr, 18, y + 12.5);
+    cairo_stroke(cr);
+    return TRUE;
+}
+static void place_plus(void)
+{
+    GtkNotebook *n = GTK_NOTEBOOK(book);
+    GtkWidget *last = gtk_notebook_get_nth_page(n, -1);
+    if (!last)
+        return;
+    GtkWidget *row = gtk_notebook_get_tab_label(n, last), *old = gtk_widget_get_parent(plus);
+    if (old == row)
+        return;
+    if (old)
+        gtk_container_remove(GTK_CONTAINER(old), plus);
+    gtk_box_pack_end(GTK_BOX(row), plus, FALSE, FALSE, 0);
+    gtk_widget_show(plus);
+}
+static void reorder_tabs(GtkNotebook *n, GtkWidget *page, guint i, gpointer data)
+{
+    place_plus();
+}
+static void close_tab(GtkWidget *button, GtkWidget *page)
+{
+    int i = gtk_notebook_page_num(GTK_NOTEBOOK(book), page);
+    if (i < 0)
+        return;
+    gtk_notebook_set_current_page(GTK_NOTEBOOK(book), i);
+    action(NULL, GINT_TO_POINTER(6));
+}
 static void add_tab(void)
 {
     Tab *t = g_new0(Tab, 1);
@@ -860,7 +978,19 @@ static void add_tab(void)
     g_object_set_data(G_OBJECT(page), "tab", t);
     gtk_widget_show_all(page);
     go(t, "", FALSE);
-    int i = gtk_notebook_append_page(GTK_NOTEBOOK(book), page, t->label);
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
+    GtkWidget *cap = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+    gtk_widget_set_name(cap, "cap");
+    gtk_box_pack_start(GTK_BOX(row), cap, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(cap), t->label);
+    GtkWidget *close = gtk_button_new_with_label("×");
+    gtk_widget_set_name(close, "tab-close");
+    gtk_widget_set_tooltip_text(close, "Закрыть вкладку");
+    g_signal_connect(close, "clicked", G_CALLBACK(close_tab), page);
+    gtk_container_add(GTK_CONTAINER(cap), close);
+    gtk_widget_show_all(row);
+    int i = gtk_notebook_append_page(GTK_NOTEBOOK(book), page, row);
+    place_plus();
     gtk_notebook_set_tab_reorderable(GTK_NOTEBOOK(book), page, TRUE);
     gtk_notebook_set_current_page(GTK_NOTEBOOK(book), i);
     gtk_widget_grab_focus(entry);
@@ -923,7 +1053,10 @@ static void action(GtkWidget *w, gpointer data)
         gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(toolbar)), toolbar);
         discard(t);
         active = NULL;
+        if (gtk_widget_get_parent(plus))
+            gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(plus)), plus);
         gtk_notebook_remove_page(GTK_NOTEBOOK(book), gtk_notebook_get_current_page(GTK_NOTEBOOK(book)));
+        place_plus();
         g_ptr_array_unref(t->history);
         g_hash_table_unref(t->tags);
         g_free(t->url);
@@ -981,6 +1114,12 @@ static gboolean key(GtkWidget *w, GdkEventKey *e, gpointer data)
 }
 void browser(const char *url)
 {
+    char *dir = g_build_filename(g_get_user_data_dir(), "frost", "cookies", NULL);
+    g_setenv("FROST_PROFILE", dir, FALSE);
+    g_free(dir);
+    char *session = g_dir_make_tmp("frost-session-XXXXXX", NULL);
+    if (session)
+        g_setenv("FROST_SESSION", session, TRUE);
     gtk_init(NULL, NULL);
     curl_global_init(CURL_GLOBAL_DEFAULT);
     win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -1031,16 +1170,13 @@ void browser(const char *url)
     config(FALSE);
     book = gtk_notebook_new();
     gtk_widget_set_name(book, "frost");
-    GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
-    for (int k = 5; k <= 6; k++)
-    {
-        GtkWidget *b = gtk_button_new_with_label(labels[k]);
-        gtk_widget_set_tooltip_text(b, k == 5 ? "Новая вкладка (Ctrl+T)" : "Закрыть вкладку (Ctrl+W)");
-        g_signal_connect(b, "clicked", G_CALLBACK(action), GINT_TO_POINTER(k));
-        gtk_container_add(GTK_CONTAINER(buttons), b);
-    }
-    gtk_notebook_set_action_widget(GTK_NOTEBOOK(book), buttons, GTK_PACK_END);
-    gtk_widget_show_all(buttons);
+    plus = g_object_ref_sink(gtk_button_new());
+    gtk_widget_set_name(plus, "new-tab");
+    gtk_widget_set_size_request(plus, 36, 23);
+    gtk_widget_set_tooltip_text(plus, "Новая вкладка (Ctrl+T)");
+    g_signal_connect(plus, "clicked", G_CALLBACK(action), GINT_TO_POINTER(5));
+    g_signal_connect(plus, "draw", G_CALLBACK(plus_draw), NULL);
+    g_signal_connect(book, "page-reordered", G_CALLBACK(reorder_tabs), NULL);
     gtk_notebook_set_scrollable(GTK_NOTEBOOK(book), TRUE);
     g_signal_connect(book, "switch-page", G_CALLBACK(switched), NULL);
     gtk_box_pack_start(GTK_BOX(root), book, TRUE, TRUE, 0);
@@ -1056,4 +1192,21 @@ void browser(const char *url)
     else if (home && *home)
         go(active, home, FALSE);
     gtk_main();
+    if (session)
+    {
+        GDir *d = g_dir_open(session, 0, NULL);
+        if (d)
+        {
+            const char *name;
+            while ((name = g_dir_read_name(d)))
+            {
+                char *file = g_build_filename(session, name, NULL);
+                g_unlink(file);
+                g_free(file);
+            }
+            g_dir_close(d);
+        }
+        g_rmdir(session);
+        g_free(session);
+    }
 }

@@ -270,6 +270,45 @@ impl Scene<'_> {
                     .unwrap_or_default();
                 b.bg = "#e9edf1".into();
             }
+            if matches!(tag, "svg" | "canvas" | "video") {
+                let (w, h) = match tag {
+                    "svg" => (24., 24.),
+                    "video" => (480., 270.),
+                    _ => (300., 150.),
+                };
+                let dim = |key: &str, default: f32| {
+                    strval(&a[key])
+                        .trim_end_matches("px")
+                        .parse::<f32>()
+                        .unwrap_or(default)
+                        .clamp(1., 4096.)
+                };
+                st.size.width = length(dim("width", w));
+                st.size.height = length(dim("height", h));
+                st.max_size.width = percent(1_f32);
+                if tag == "video" {
+                    b.kind = 5;
+                    b.hint = strval(&a["src"]).into();
+                } else {
+                    b.kind = 4;
+                    b.hint = strval(&r[3]).into();
+                    if tag == "svg" {
+                        for k in ["fill", "stroke"] {
+                            let value = get(k);
+                            if !value.is_empty()
+                                && a.get(k).is_none()
+                                && value
+                                    .bytes()
+                                    .all(|c| c.is_ascii_alphanumeric() || b"#(),. %".contains(&c))
+                            {
+                                b.hint =
+                                    b.hint
+                                        .replacen("<svg ", &format!("<svg {k}=\"{value}\" "), 1);
+                            }
+                        }
+                    }
+                }
+            }
             if tag == "img" {
                 b.kind = 3;
                 b.href = strval(&a["src"]).into();
@@ -485,6 +524,9 @@ impl Scene<'_> {
                 st.flex_shrink = 0.;
             }
             if b.kind == 3 && get("height") == "100%" && get("width") == "100%" {
+                if b.radius == 0 {
+                    b.radius = self.boxes[parent].radius;
+                }
                 st.size.width = percent(1_f32);
                 st.size.height = percent(1_f32);
             }
@@ -492,7 +534,7 @@ impl Scene<'_> {
                 b.text = strval(&a["aria-label"]).into();
                 b.font.size = 12.;
             }
-            if b.text.is_empty() && a.get("data-icon").is_some() {
+            if b.text.is_empty() && a.get("data-icon").is_some() && self.children[i].is_empty() {
                 b.text = match strval(&a["data-icon"]) {
                     "chat" => "◫",
                     "send" => "➤",
@@ -620,7 +662,9 @@ pub fn draw(ui: Ptr, rows: &[V]) -> bool {
         || rows.len() > 3000
         || !rows.iter().any(|r| {
             let css = strval(&r[2]["style"]);
-            css.contains("display:flex") || css.contains("display:grid")
+            css.contains("display:flex")
+                || css.contains("display:grid")
+                || matches!(strval(&r[1]), "svg" | "canvas" | "video")
         })
     {
         return false;

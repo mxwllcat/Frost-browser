@@ -228,6 +228,8 @@ fn declarations(input: &str) -> String {
                     | "font-weight"
                     | "font-style"
                     | "color"
+                    | "fill"
+                    | "stroke"
                     | "display"
                     | "text-align"
                     | "text-decoration"

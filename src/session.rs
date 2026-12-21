@@ -46,6 +46,7 @@ struct Page {
     output: BufReader<ChildStdout>,
     fields: V,
     snapshot: V,
+    unchanged: bool,
 }
 impl Drop for Page {
     fn drop(&mut self) {
@@ -63,7 +64,13 @@ impl Page {
             .take(8 * 1024 * 1024)
             .read_line(&mut buf)
             .ok()?;
-        self.snapshot = serde_json::from_str(&buf).ok()?;
+        let next: V = serde_json::from_str(&buf).ok()?;
+        self.unchanged = next[1].is_null() && self.snapshot[0] == next[0] && v["id"] == 0;
+        if self.unchanged {
+            self.snapshot[3] = next[3].clone();
+        } else {
+            self.snapshot = next;
+        }
         self.snapshot[1].as_array()?;
         Some(())
     }
@@ -82,6 +89,7 @@ impl Page {
             output,
             fields: json!({}),
             snapshot: V::Null,
+            unchanged: false,
         };
         page.send(json!({"url":url,"html":html,"dark":dark,"viewport":viewport}))?;
         Some(page)
@@ -388,4 +396,13 @@ unsafe extern "C" fn page_reflow(p: *mut Page, ui: Ptr) {
 #[no_mangle]
 unsafe extern "C" fn page_socket(p: *mut Page) -> i32 {
     (*p).input.as_raw_fd()
+}
+
+#[no_mangle]
+unsafe extern "C" fn page_delay(p: *mut Page) -> u32 {
+    (&*p).snapshot[3].as_u64().unwrap_or(0) as u32
+}
+#[no_mangle]
+unsafe extern "C" fn page_idle(p: *mut Page) -> i32 {
+    (*p).unchanged as i32
 }

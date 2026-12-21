@@ -1,6 +1,6 @@
 // Each document gets a fresh Boa realm. Only the same-origin request primitive is native.
 globalThis.window=globalThis;
-const logs=[], nodes=[], timers=[];
+const logs=[], nodes=[], timers=new Map();
 globalThis.console=Object.fromEntries(['log','info','warn','error','debug'].map(k=>[k,(...x)=>{if(logs.length<80)logs.push(x.join(' ').slice(0,512))}]));
 globalThis.navigator={userAgent:'Frost'};
 globalThis.history={pushState:(_,__,p)=>location.pathname=p,replaceState:(_,__,p)=>location.pathname=p};
@@ -10,9 +10,30 @@ globalThis.matchMedia=query=>({
  media:query,addEventListener(){},removeEventListener(){}
 });
 globalThis.Blob=class {};
-globalThis.setTimeout=(fn,ms)=>{if(ms<100&&timers.length<32)timers.push(fn);return timers.length};
-globalThis.clearTimeout=()=>{};
-globalThis.requestAnimationFrame=fn=>setTimeout(fn,0);
+let nextTimer=0;
+function schedule(fn,ms,args,repeat){
+ if(typeof fn!=='function'||timers.size>=128)return 0;
+ const delay=Math.max(16,Math.min(2147483647,Number(ms)||0));
+ timers.set(++nextTimer,{fn,args,due:Date.now()+delay,period:repeat?delay:0});
+ return nextTimer
+}
+globalThis.setTimeout=(fn,ms,...args)=>schedule(fn,ms,args,false);
+globalThis.setInterval=(fn,ms,...args)=>schedule(fn,ms,args,true);
+globalThis.clearTimeout=globalThis.clearInterval=globalThis.cancelAnimationFrame=id=>{timers.delete(id)};
+globalThis.requestAnimationFrame=fn=>setTimeout(()=>fn(Date.now()),16);
+globalThis.queueMicrotask=fn=>Promise.resolve().then(fn).catch(console.error);
+function runTimers(){
+ const now=Date.now();
+ for(const [id,t] of [...timers]){
+  if(t.due>now||!timers.has(id))continue;
+  if(t.period)t.due=now+t.period;else timers.delete(id);
+  try{t.fn.apply(window,t.args)}catch(e){console.error(e)}
+ }
+}
+function nextDelay(){
+ if(!timers.size)return 0;
+ return Math.max(1,Math.min(...[...timers.values()].map(t=>t.due))-Date.now())
+}
 globalThis.fetch=async (url,opt={})=>{
  let [status,text]=JSON.parse(__request(String(url),opt.method||'GET',opt.body||''));
  if(!status)throw Error('Запрос отклонён');
@@ -102,17 +123,8 @@ for(let [key,k] of Object.entries({id:'id',href:'href',className:'class',src:'sr
  Object.defineProperty(Element.prototype,key,{get(){return this.attrs[k]||''},set(v){this.setAttribute(k,v)}});
 for(let k of ['hidden','disabled','checked'])Object.defineProperty(Element.prototype,k,{get(){return this.hasAttribute(k)},set(v){if(v)this.setAttribute(k,'');else this.removeAttribute(k)}});
 const document=globalThis.document=new Element('#document');
-// Page-local preferences only. The HTTP session cookie jar stays private.
-const preferences=new Map();
 Object.defineProperty(document,'cookie',{
- get(){return [...preferences].map(([k,v])=>k+'='+v).join('; ')},
- set(value){
-  const [pair,...attrs]=String(value).split(';');
-  const i=pair.indexOf('='), key=pair.slice(0,i).trim();
-  if(i<1||!key||pair.length>4096)return;
-  if(attrs.some(a=>/^\s*max-age\s*=\s*-?0+\s*$/i.test(a)))preferences.delete(key);
-  else if(preferences.size<64||preferences.has(key))preferences.set(key,pair.slice(i+1).trim())
- }
+ get(){return __cookie()},set(v){__cookie(String(v))}
 });
 Object.assign(document,{createElement:t=>new Element(t),createElementNS:(_,t)=>new Element(t),createTextNode:s=>new Element('#text',{},s),
  createDocumentFragment:()=>new Element('#fragment'),getElementById:id=>document.querySelector('#'+id)});
@@ -133,16 +145,25 @@ function snapshot(){
  let out=[];
  function walk(n,parent){
   if(n.tag==='#text'){out.push([parent,n.tag,{},n.data]);return}
-  if(['style','script','head','svg','template','noscript'].includes(n.tag))return;
+  if(['style','script','head','template','noscript'].includes(n.tag))return;
   let a={...n.attrs,'data-frost':String(n.uid)};
   if(n.tag==='input'||n.tag==='textarea')a.value=n.value;
   if(n.followEnd)a['data-frost-end']='1';
   a.style=(a.style||'')+';'+Object.entries(n.style).map(([k,v])=>k.replace(/[A-Z]/g,c=>'-'+c.toLowerCase())+':'+v).join(';');
+  if(n.tag==='video'){
+   a.src=a.src||n.querySelector('source')?.src||'';
+   out.push([parent,n.tag,a,'']);return
+  }
+  if(n.tag==='svg'||n.tag==='canvas'){
+   const data=graphic(n);
+   if(data.length<=262144)out.push([parent,n.tag,a,data]);
+   return
+  }
   let i=out.push([parent,n.tag,a,'']);
   for(let x of n.childNodes)walk(x,i)
  }
  walk(document.body,0);
- return JSON.stringify([document.title,out,logs.splice(0)])
+ return JSON.stringify([document.title,out,logs.splice(0),nextDelay()])
 }
 globalThis.Image=class extends Element {constructor(){super('img')}};
 Date.prototype.toLocaleDateString??=function(){return this.toDateString()};
@@ -187,5 +208,31 @@ function streamEvents(batch){
   let e=new Event(type);
   if(kind==='data')Object.assign(e,{data,lastEventId,origin:location.origin});
   source.dispatchEvent(e)
+ }
+}
+
+let liveSocket=null, socketSequence=0;
+globalThis.WebSocket=class extends Events{
+ static CONNECTING=0;static OPEN=1;static CLOSING=2;static CLOSED=3;
+ CONNECTING=0;OPEN=1;CLOSING=2;CLOSED=3;
+ constructor(url,protocols){
+  super();
+  if(liveSocket||protocols?.length)throw Error('Frost: один WebSocket без подпротокола');
+  this.url=String(url);this.serial=++socketSequence;this.readyState=0;this.out=[];
+  liveSocket=this
+ }
+ send(data){
+  if(this.readyState!==1||typeof data!=='string'||this.out.length>=31)throw Error('WebSocket: send');
+  this.out.push(data)
+ }
+ close(){if(this.readyState<2){this.readyState=2;this.out.push(null)}}
+};
+function socketEvents(batch){
+ for(const [id,type,data] of batch){
+  const s=liveSocket;
+  if(!s||s.serial!==id)continue;
+  if(type==='open'){if(s.readyState===2)continue;s.readyState=1}
+  if(type==='close'){s.readyState=3;liveSocket=null}
+  s.dispatchEvent(new Event(type,{data,origin:location.origin}))
  }
 }

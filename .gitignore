@@ -45,3 +45,4 @@ settings.ini
 auth.json
 config.local.*
 /screenshots/
+*.jar

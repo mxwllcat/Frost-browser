@@ -1,6 +1,11 @@
-#frost > header {background-image:linear-gradient(to bottom,#8eafcf,#bad3e9);padding:4px 5px 0;border:none;}
-#frost > header tab {background-image:linear-gradient(to bottom,#e8f3fc,#b7cfe6);border:1px solid #7998b6;border-bottom:none;border-radius:5px 5px 0 0;padding:2px 8px;min-height:22px;margin:0 2px 0 0;box-shadow:inset 0 1px white;}
-#frost > header tab:checked {background-image:linear-gradient(to bottom,white,#f3f9ff);box-shadow:inset 0 2px #f4b859;}
+#frost > header {background-image:linear-gradient(to bottom,#82b1ed,#447cca);padding:5px 5px 0;border:none;}
+#frost > header tab {background:none;border:none;padding:0;min-height:0;margin:0;box-shadow:none;}
+#frost > header tab #cap {background-image:linear-gradient(#c6e1ff,#93b9ec);border:1px solid #4774ac;border-bottom:none;border-radius:10px 10px 0 0;padding:1px 5px 1px 12px;min-height:24px;box-shadow:inset 0 1px rgba(255,255,255,.55);}
+#frost > header tab:hover #cap {background-image:linear-gradient(#daedff,#aacdf7);}
+#frost > header tab:checked #cap {background-image:linear-gradient(white,#f3f9ff);box-shadow:inset 0 1px white;}
+#frost > header button#new-tab {min-width:36px;padding:0;border:none;background:none;box-shadow:none;}
+#frost > header button#tab-close {padding:0;min-width:16px;min-height:16px;border-radius:10px;}
+#frost > header button#tab-close:hover {background:#d64e42;color:white;border-color:#a92d28;}
 #frost > header label,#toolbar button,#toolbar entry,#frost > header button,#status {font:13px "Segoe UI",Sans;color:#122d48;text-shadow:none;}
 #toolbar {background-image:linear-gradient(to bottom,#f3f9ff,#e2effa 48%,#d2e4f6 51%,#e0edf9);border-bottom:1px solid #9ab4cc;padding:5px 7px;}
 #toolbar button,#frost > header button {min-width:18px;min-height:21px;padding:1px 5px;border:1px solid transparent;border-radius:3px;background:none;box-shadow:none;}
