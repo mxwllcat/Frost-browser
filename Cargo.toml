@@ -1,0 +1,22 @@
+[package]
+name="frost"
+version="0.1.0"
+edition="2021"
+[profile.release]
+strip=true
+
+[features]
+webkit = []
+
+[dependencies]
+cssparser = "0.35"
+taffy = { version = "0.9", default-features = false, features = ["std","taffy_tree","flexbox","grid","block_layout"] }
+boa_engine = { version = "0.22", default-features = false }
+scraper = { version = "0.24", default-features = false }
+serde_json = "1"
+libc = "0.2"
+url = "2"
+curl = "0.4"
+
+[profile.release.package."*"]
+opt-level = 1

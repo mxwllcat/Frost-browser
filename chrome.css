@@ -1,0 +1,25 @@
+#frost > header {background-image:linear-gradient(to bottom,#8eafcf,#bad3e9);padding:4px 5px 0;border:none;}
+#frost > header tab {background-image:linear-gradient(to bottom,#e8f3fc,#b7cfe6);border:1px solid #7998b6;border-bottom:none;border-radius:5px 5px 0 0;padding:2px 8px;min-height:22px;margin:0 2px 0 0;box-shadow:inset 0 1px white;}
+#frost > header tab:checked {background-image:linear-gradient(to bottom,white,#f3f9ff);box-shadow:inset 0 2px #f4b859;}
+#frost > header label,#toolbar button,#toolbar entry,#frost > header button,#status {font:13px "Segoe UI",Sans;color:#122d48;text-shadow:none;}
+#toolbar {background-image:linear-gradient(to bottom,#f3f9ff,#e2effa 48%,#d2e4f6 51%,#e0edf9);border-bottom:1px solid #9ab4cc;padding:5px 7px;}
+#toolbar button,#frost > header button {min-width:18px;min-height:21px;padding:1px 5px;border:1px solid transparent;border-radius:3px;background:none;box-shadow:none;}
+#toolbar button label,#frost > header button label {color:inherit;}
+#toolbar button:hover,#frost > header button:hover,#toolbar button:checked {background-image:linear-gradient(white,#b3dcff);border-color:#759ab9;}
+#toolbar button:active {background:#a4d5fc;}
+#toolbar button#back {background-image:linear-gradient(#7cc9ff,#1266b5 52%,#4597e8);color:white;border:1px solid #2468ad;border-radius:16px;box-shadow:inset 0 1px white;font:bold 17px Sans;min-height:26px;min-width:16px;}
+#toolbar entry {background:white;border:1px solid #87a5bf;border-radius:2px;box-shadow:inset 0 1px #e0e9f2;min-height:24px;padding:0 6px;caret-color:#142f49;}
+#toolbar entry:focus {border-color:#168ee4;}
+#toolbar entry placeholder {color:#576c82;}
+#status {background-image:linear-gradient(#f7fafd,#dce8f4);font-size:12px;padding:3px 8px;border-top:1px solid #b1c6d9;}
+#panel,#panel notebook > header {background:#e8f1fb;color:#18324b;}
+#panel label,#panel notebook > header label {color:#18324b;font:13px "Segoe UI",Sans;}
+#panel button,#panel entry,#panel spinbutton {color:#18324b;border:1px solid #90aac4;border-radius:3px;background-image:linear-gradient(white,#d5e5f6);box-shadow:none;text-shadow:none;caret-color:#142f49;min-height:23px;}
+#panel entry,#panel spinbutton {background:white;}
+#panel entry placeholder {color:#6e8295;}
+#panel button:hover {background-image:linear-gradient(white,#b3dcff);}
+#panel notebook > header tab:checked {background:#fff;box-shadow:inset 0 2px #f4b859;}
+#panel notebook > stack, #panel notebook > stack > box {background-color:#e8f1fb;}
+#web-field {border-radius:12px;box-shadow:none;padding:0 12px;min-height:20px;}
+#web-field:focus {border:1px solid #8e85d7;}
+#frost > header tab label {min-height:16px;padding:0;margin:0;}
