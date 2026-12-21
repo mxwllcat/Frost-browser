@@ -10,7 +10,6 @@ globalThis.matchMedia=query=>({
  media:query,addEventListener(){},removeEventListener(){}
 });
 globalThis.Blob=class {};
-globalThis.EventSource=class {constructor(){console.warn("EventSource: поток недоступен")} addEventListener(){} close(){}};
 globalThis.setTimeout=(fn,ms)=>{if(ms<100&&timers.length<32)timers.push(fn);return timers.length};
 globalThis.clearTimeout=()=>{};
 globalThis.requestAnimationFrame=fn=>setTimeout(fn,0);
@@ -166,3 +165,27 @@ Object.defineProperty(Element.prototype,'innerHTML',{
   return this.childNodes.map(n=>n.tag==='#text'?esc(n.data):'<'+n.tag+Object.entries(n.attrs).map(([k,v])=>' '+k+'="'+esc(v)+'"').join('')+'>'+n.innerHTML+'</'+n.tag+'>').join('')
  }
 });
+
+let liveSource=null, streamSequence=0;
+globalThis.EventSource=class extends Events {
+ static CONNECTING=0; static OPEN=1; static CLOSED=2;
+ CONNECTING=0; OPEN=1; CLOSED=2;
+ constructor(url){
+  super();
+  if(liveSource)throw Error('Frost: один EventSource на документ');
+  this.url=String(url);this.readyState=0;this.serial=++streamSequence;
+  liveSource=this
+ }
+ close(){this.readyState=2;if(liveSource===this)liveSource=null}
+};
+function streamEvents(batch){
+ for(const [serial,kind,type,data,lastEventId] of batch){
+  const source=liveSource;
+  if(!source||source.serial!==serial)continue;
+  if(kind==='closed')source.close();
+  else if(kind!=='data')source.readyState=kind==='open'?1:0;
+  let e=new Event(type);
+  if(kind==='data')Object.assign(e,{data,lastEventId,origin:location.origin});
+  source.dispatchEvent(e)
+ }
+}

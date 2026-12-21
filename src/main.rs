@@ -1,4 +1,5 @@
 mod layout;
+mod stream;
 #[no_mangle]
 pub extern "C" fn chrome_css() -> *const std::ffi::c_char {
     concat!(include_str!("../chrome.css"), "\0").as_ptr().cast()

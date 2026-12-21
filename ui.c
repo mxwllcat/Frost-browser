@@ -1,4 +1,7 @@
 #include <curl/curl.h>
+#include <glib-unix.h>
+#include <sys/socket.h>
+extern int page_socket(void *);
 #include <gtk/gtk.h>
 #include <string.h>
 #ifdef WITH_WEBKIT
@@ -15,7 +18,8 @@ typedef struct
     GtkWidget *box, *label, *view, *scene;
     struct Layer *layer;
     int image_count;
-    guint resize_timer;
+    guint resize_timer, watch, queued;
+    gboolean streaming;
     int last_width, last_height;
     char *url, *status;
     GString *log;
@@ -318,6 +322,21 @@ static void item(GtkWidget *, const char *, int, const char *);
 static gboolean context_menu(GtkWidget *, GdkEventButton *, Tab *);
 static void add_tab(void);
 #include "scene.h"
+static void run_action(Tab *, unsigned);
+static gboolean wake_page(gint fd, GIOCondition cond, gpointer data)
+{
+    Tab *t = data;
+    t->watch = 0;
+    char byte;
+    if ((cond & G_IO_IN) && recv(fd, &byte, 1, MSG_DONTWAIT) == 1)
+        run_action(t, 0);
+    return G_SOURCE_REMOVE;
+}
+static void watch_page(Tab *t)
+{
+    t->watch = g_unix_fd_add(page_socket(t->page), G_IO_IN | G_IO_HUP | G_IO_ERR, wake_page, t);
+}
+
 static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
 {
     Job *j = g_task_get_task_data(G_TASK(r));
@@ -355,6 +374,29 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
         gtk_text_buffer_delete_mark(b, j->mark);
         return;
     }
+    gboolean live = t->streaming;
+    GHashTable *values = NULL;
+    gpointer focus = NULL;
+    int pos = 0, anchor = 0;
+    if (live)
+    {
+        t->streaming = FALSE;
+        values = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+        for (GList *i = t->fields; i; i = i->next)
+        {
+            gpointer key = g_object_get_data(i->data, "id");
+            if (gtk_widget_is_focus(i->data))
+            {
+                focus = key;
+                pos = gtk_editable_get_position(i->data);
+                g_object_get(i->data, "selection-bound", &anchor, NULL);
+            }
+            g_hash_table_insert(values, key, g_strdup(gtk_entry_get_text(i->data)));
+        }
+        g_cancellable_cancel(t->cancel);
+        g_clear_object(&t->cancel);
+        t->cancel = g_cancellable_new();
+    }
     g_list_free(t->fields);
     t->fields = NULL;
     if (t->scene)
@@ -373,16 +415,42 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
     b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(t->view));
     g_hash_table_remove_all(t->tags);
     gtk_widget_set_sensitive(t->view, TRUE);
-    if (j->action)
+    if (j->action || live)
     {
         if (!ok)
         {
+            if (values)
+                g_hash_table_unref(values);
             status(t, "Процесс страницы остановлен · F5 — перезагрузка");
             return;
         }
         t->page = j->page;
         j->page = NULL;
         page_draw(t->page, t);
+        watch_page(t);
+        if (live)
+        {
+            for (GList *i = t->fields; i; i = i->next)
+            {
+                gpointer key = g_object_get_data(i->data, "id");
+                const char *text = g_hash_table_lookup(values, key);
+                if (text)
+                    gtk_entry_set_text(i->data, text);
+                if (focus == key && active == t)
+                {
+                    gtk_widget_grab_focus(i->data);
+                    gtk_editable_select_region(i->data, anchor, pos);
+                }
+            }
+            g_hash_table_unref(values);
+            if (t->queued)
+            {
+                unsigned id = t->queued;
+                t->queued = 0;
+                run_action(t, id);
+            }
+            return;
+        }
         status(t, "Frost   /   DOM обновлён   /   F12 — инструменты");
         return;
     }
@@ -401,6 +469,7 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
         t->page = j->page;
         j->page = NULL;
         page_draw(t->page, t);
+        watch_page(t);
     }
     else if (j->data->len)
     {
@@ -442,14 +511,32 @@ static void request(Tab *t, const char *u, GtkTextMark *m)
 }
 static void activate_control(GtkWidget *w, Tab *t)
 {
-    if (!t->page)
+    unsigned id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(w), "id"));
+    if (t->streaming)
+        t->queued = id;
+    else if (t->page)
+        run_action(t, id);
+}
+static void run_action(Tab *t, unsigned id)
+{
+    if (t->watch)
+    {
+        g_source_remove(t->watch);
+        t->watch = 0;
+    }
+    t->action = id;
+    if (!id)
+    {
+        t->streaming = TRUE;
+        request(t, t->url, NULL);
         return;
+    }
     for (GList *l = t->fields; l; l = l->next)
     {
         GtkWidget *f = l->data;
         page_field(t->page, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(f), "id")), gtk_entry_get_text(GTK_ENTRY(f)));
     }
-    t->action = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(w), "id"));
+
     gtk_widget_set_sensitive(t->scene ? t->scene : t->view, FALSE);
     g_cancellable_cancel(t->cancel);
     g_clear_object(&t->cancel);
@@ -584,6 +671,9 @@ static void discard(Tab *t)
         g_source_remove(t->resize_timer);
         t->resize_timer = 0;
     }
+    if (t->watch)
+        g_source_remove(t->watch);
+    t->watch = t->queued = t->streaming = 0;
     page_free(t->page);
     t->page = NULL;
     g_list_free(t->fields);

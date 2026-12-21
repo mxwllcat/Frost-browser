@@ -1,5 +1,9 @@
 use super::{c_char, CString, Flow, Ptr};
 use serde_json::{json, Value as V};
+use std::os::{
+    fd::{AsRawFd, OwnedFd},
+    unix::net::UnixStream,
+};
 use std::{
     ffi::CStr,
     io::{BufRead, BufReader, Read, Write},
@@ -37,6 +41,7 @@ extern "C" {
     );
 }
 struct Page {
+    input: UnixStream,
     child: Child,
     output: BufReader<ChildStdout>,
     fields: V,
@@ -50,7 +55,7 @@ impl Drop for Page {
 }
 impl Page {
     fn send(&mut self, v: V) -> Option<()> {
-        let input = self.child.stdin.as_mut()?;
+        let input = &mut self.input;
         writeln!(input, "{v}").ok()?;
         let mut buf = String::new();
         self.output
@@ -63,14 +68,16 @@ impl Page {
         Some(())
     }
     fn start(url: &str, html: &str, dark: bool, viewport: i32) -> Option<Self> {
+        let (input, rx) = UnixStream::pair().ok()?;
         let mut child = Command::new(std::env::current_exe().ok()?)
             .arg("--worker")
-            .stdin(Stdio::piped())
+            .stdin(OwnedFd::from(rx))
             .stdout(Stdio::piped())
             .spawn()
             .ok()?;
         let output = BufReader::new(child.stdout.take()?);
         let mut page = Self {
+            input,
             child,
             output,
             fields: json!({}),
@@ -376,4 +383,9 @@ unsafe extern "C" fn page_reflow(p: *mut Page, ui: Ptr) {
     if let Some(rows) = (&*p).snapshot[1].as_array() {
         crate::layout::draw(ui, rows);
     }
+}
+
+#[no_mangle]
+unsafe extern "C" fn page_socket(p: *mut Page) -> i32 {
+    (*p).input.as_raw_fd()
 }

@@ -273,6 +273,7 @@ pub fn worker() {
     let mut css = String::new();
     let mut dark = false;
     let mut viewport = 1060;
+    let mut stream = crate::stream::Stream::default();
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         unsafe {
             libc::alarm(14);
@@ -297,12 +298,34 @@ pub fn worker() {
         } else {
             NET.with_borrow_mut(|n| {
                 let n = n.as_mut().unwrap();
-                n.post = 2;
+                n.post = if cmd["id"] == 0 { 0 } else { 2 };
                 n.left = 12
             });
-            if let Err(e) = eval(&mut c, &format!("action({},{})", cmd["id"], cmd["fields"])) {
+            let script = if cmd["id"] == 0 {
+                format!("streamEvents({})", json!(stream.drain()))
+            } else {
+                format!("action({},{})", cmd["id"], cmd["fields"])
+            };
+            if let Err(e) = eval(&mut c, &script) {
                 logs.push(e)
             }
+        }
+        let spec: V = eval(
+            &mut c,
+            "JSON.stringify(liveSource?[liveSource.serial,liveSource.url]:[])",
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+        if !NET.with_borrow_mut(|n| {
+            let n = n.as_mut().unwrap();
+            stream.update(&spec, &n.base, &mut n.http)
+        }) {
+            logs.push("EventSource: соединение отклонено".into());
+            let _ = eval(
+                &mut c,
+                "if(liveSource){const s=liveSource;s.close();s.dispatchEvent(new Event('error'))}",
+            );
         }
         let mut snapshot: V = serde_json::from_str(&eval(&mut c, "snapshot()").unwrap()).unwrap();
         NET.with_borrow_mut(|n| logs.append(&mut n.as_mut().unwrap().logs));
