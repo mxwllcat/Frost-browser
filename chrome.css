@@ -28,3 +28,18 @@
 #web-field {border-radius:12px;box-shadow:none;padding:0 12px;min-height:20px;}
 #web-field:focus {border:1px solid #8e85d7;}
 #frost > header tab label {min-height:16px;padding:0;margin:0;}
+#web-field {background:#fff; color:#142237; caret-color:#142237; border:1px solid #8799ac; text-shadow:none;}
+#web-field placeholder placeholder {color:#576c82;}
+#web-field selection selection {background:#245fa0;color:white;}
+#gray-window #frost > header {background:linear-gradient(#555c65,#383f47);}
+#gray-window #frost > header tab #cap {background:linear-gradient(#d6dade,#b0b6bc);border-color:#777e87;}
+#gray-window #frost > header tab:checked #cap {background:linear-gradient(#fff,#eceff1);}
+#gray-window #toolbar,#gray-window #status {background:linear-gradient(#f2f4f6,#d5d9de);border-color:#a8afb7;color:#232931;}
+#gray-window #toolbar button:hover,#gray-window #toolbar button:checked {background:#fff;border-color:#9098a0;}
+#gray-window #toolbar button#back {background:linear-gradient(#75818b,#3e4853);border-color:#535a61;}
+#gray-window #toolbar entry {border-color:#939ca6;}
+#gray-window #toolbar button#back:hover {background:#425569;}
+#panel notebook > stack > box checkbutton {color:#18324b;}
+#panel notebook > stack > box entry {color:#182a38;}
+#panel notebook > stack > box textview text {color:#192838;background:#fcfdff;}
+#panel notebook > stack > box textview text selection {background:#2562ad;color:white;}

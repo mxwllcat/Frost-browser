@@ -1,5 +1,8 @@
 mod layout;
+mod modules;
+mod mse;
 mod profile;
+mod script_policy;
 mod stream;
 mod ws;
 #[no_mangle]

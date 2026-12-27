@@ -2,6 +2,7 @@ typedef struct
 {
     int x, y, w, h, size, radius, flags;
     unsigned id;
+    int clip[4], cover;
     const char *text, *fg, *bg, *url, *hint;
 } Paint;
 typedef struct Layer
@@ -16,10 +17,12 @@ typedef struct
 {
     Paint p;
     GdkPixbuf *image;
+    char *preview;
 } Element;
 static void element_free(gpointer ptr)
 {
     Element *e = ptr;
+    g_free(e->preview);
     g_free((void *)e->p.text);
     g_free((void *)e->p.url);
     g_free((void *)e->p.fg);
@@ -43,7 +46,15 @@ int viewport(Tab *t, int axis)
 }
 static PangoLayout *typeset(GtkWidget *w, const char *s, int size, int flags, int width)
 {
-    PangoLayout *l = gtk_widget_create_pango_layout(w, s);
+    PangoLayout *l;
+    if (w)
+        l = gtk_widget_create_pango_layout(w, s);
+    else {
+        PangoContext *context = pango_font_map_create_context(pango_cairo_font_map_get_default());
+        l = pango_layout_new(context);
+        g_object_unref(context);
+        pango_layout_set_text(l, s, -1);
+    }
     PangoFontDescription *f = pango_font_description_new();
     pango_font_description_set_family(f, "Sans");
     pango_font_description_set_absolute_size(f, size * PANGO_SCALE);
@@ -52,7 +63,7 @@ static PangoLayout *typeset(GtkWidget *w, const char *s, int size, int flags, in
     pango_layout_set_font_description(l, f);
     pango_font_description_free(f);
     pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
-    pango_layout_set_width(l, MAX(1, width) * PANGO_SCALE);
+    pango_layout_set_width(l, flags & 128 ? -1 : MAX(1, width) * PANGO_SCALE);
     pango_layout_set_alignment(l, flags & 4 ? PANGO_ALIGN_CENTER : flags & 8 ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT);
     if (flags & 2)
     {
@@ -65,7 +76,7 @@ static PangoLayout *typeset(GtkWidget *w, const char *s, int size, int flags, in
 }
 void text_extent(Tab *t, const char *s, int size, int flags, int width, int *out)
 {
-    PangoLayout *l = typeset(t->view, s, size, flags, width);
+    PangoLayout *l = typeset(t ? t->view : NULL, s, size, flags, width);
     pango_layout_get_pixel_size(l, out, out + 1);
     g_object_unref(l);
 }
@@ -78,6 +89,11 @@ static void rounded_path(cairo_t *c, int x, int y, int b, int h, int radius)
     cairo_arc(c, x + r, y + h - r, r, G_PI_2, G_PI);
     cairo_arc(c, x + r, y + r, r, G_PI, 3 * G_PI_2);
     cairo_close_path(c);
+}
+static void load_picture(Layer *l, Element *e, const char *url)
+{
+    // The drawing area owns the element. A reflow can destroy it during download.
+    queue_request(l->t, url, NULL, l->area, e);
 }
 static gboolean layer_draw(GtkWidget *w, cairo_t *c, Layer *l)
 {
@@ -95,6 +111,14 @@ static gboolean layer_draw(GtkWidget *w, cairo_t *c, Layer *l)
         int x = p->x, y = p->y, h = p->h, b = p->w;
         if (y + h < y1 || y > y2 || x + b < x1 || x > x2)
             continue;
+        cairo_save(c);
+        cairo_rectangle(c, p->clip[0], p->clip[1], p->clip[2]-p->clip[0], p->clip[3]-p->clip[1]);
+        cairo_clip(c);
+        if (e->preview)
+        {
+            load_picture(l, e, e->preview);
+            g_clear_pointer(&e->preview, g_free);
+        }
         GdkRGBA color;
         if (*p->bg && gdk_rgba_parse(&color, p->bg))
         {
@@ -104,9 +128,9 @@ static gboolean layer_draw(GtkWidget *w, cairo_t *c, Layer *l)
         }
         if (e->image)
         {
-            double iw = gdk_pixbuf_get_width(e->image), ih = gdk_pixbuf_get_height(e->image), k = MIN(b / iw, h / ih);
+            double iw = gdk_pixbuf_get_width(e->image), ih = gdk_pixbuf_get_height(e->image), k = p->cover ? MAX(b / iw, h / ih) : MIN(b / iw, h / ih);
             cairo_save(c);
-            if (p->radius > 0)
+            if (p->radius > 0 || p->cover)
             {
                 rounded_path(c, x, y, b, h, p->radius);
                 cairo_clip(c);
@@ -114,13 +138,28 @@ static gboolean layer_draw(GtkWidget *w, cairo_t *c, Layer *l)
             cairo_translate(c, x + (b - iw * k) / 2, y + (h - ih * k) / 2);
             cairo_scale(c, k, k);
             gdk_cairo_set_source_pixbuf(c, e->image, 0, 0);
-            cairo_paint(c);
+            if ((p->flags >> 8) == 9) {
+                cairo_pattern_t *mask = cairo_pattern_reference(cairo_get_source(c));
+                if (!gdk_rgba_parse(&color, p->fg))
+                    gdk_rgba_parse(&color, "black");
+                gdk_cairo_set_source_rgba(c, &color);
+                cairo_mask(c, mask);
+                cairo_pattern_destroy(mask);
+            } else
+                cairo_paint(c);
             cairo_restore(c);
         }
         else if (*p->text)
         {
             PangoLayout *label = typeset(w, p->text, p->size, p->flags, b);
             int ht;
+            // Keep the label within its clipping ancestor, including glyphs
+            // on the last line. This also keeps subsequent metadata readable.
+            if (p->clip[3] < y + h) {
+                h = p->clip[3] - y;
+                pango_layout_set_height(label, MAX(1, h) * PANGO_SCALE);
+                pango_layout_set_ellipsize(label, PANGO_ELLIPSIZE_END);
+            }
             pango_layout_get_pixel_size(label, NULL, &ht);
             if (!gdk_rgba_parse(&color, p->fg))
                 gdk_rgba_parse(&color, "#21262d");
@@ -133,6 +172,7 @@ static gboolean layer_draw(GtkWidget *w, cairo_t *c, Layer *l)
             cairo_restore(c);
             g_object_unref(label);
         }
+        cairo_restore(c);
     }
     return FALSE;
 }
@@ -142,6 +182,8 @@ static gboolean layer_click(GtkWidget *w, GdkEventButton *ev, Layer *l)
     for (int i = (int)l->items->len - 1; i >= 0; i--)
     {
         Paint *p = &((Element *)g_ptr_array_index(l->items, i))->p;
+        if (ev->x < p->clip[0] || ev->x >= p->clip[2] || ev->y < p->clip[1] || ev->y >= p->clip[3])
+            continue;
         if (ev->x < p->x || ev->x >= p->x + p->w || ev->y < p->y || ev->y >= p->y + p->h)
             continue;
         if (p->id && ev->button == 1)
@@ -171,7 +213,7 @@ static gboolean layer_click(GtkWidget *w, GdkEventButton *ev, Layer *l)
                 add_tab();
                 t = active;
             }
-            go(t, u, FALSE);
+            go(t, u);
         }
         g_free(u);
         return TRUE;
@@ -222,6 +264,7 @@ void scene_open(Tab *t, int w, int h)
     GtkWidget *old = gtk_widget_get_parent(t->view);
     gtk_widget_set_no_show_all(old, TRUE);
     gtk_widget_hide(old);
+    t->resize_pending = FALSE;
     t->last_width = w;
     t->last_height = h;
     t->image_count = t->vectors = 0;
@@ -257,7 +300,11 @@ void scene_item(Tab *t, const Paint *p)
         pop_layer(t);
         return;
     }
-    l->height = MAX(l->height, p->y + p->h);
+    if (p->clip[0] >= p->clip[2] || p->clip[1] >= p->clip[3] ||
+        p->y + p->h <= p->clip[1] || p->y >= p->clip[3] ||
+        p->x + p->w <= p->clip[0] || p->x >= p->clip[2])
+        return;
+    l->height = MAX(l->height, MIN(p->clip[3], p->y + p->h));
     int kind = p->flags >> 8;
     if (kind == 1 || kind == 2)
     {
@@ -269,19 +316,26 @@ void scene_item(Tab *t, const Paint *p)
         gtk_entry_set_visibility(GTK_ENTRY(f), kind != 2);
         gtk_widget_set_size_request(f, p->w, p->h);
         g_object_set_data(G_OBJECT(f), "id", GUINT_TO_POINTER(p->id));
+        g_signal_connect(f, "activate", G_CALLBACK(activate_control), t);
         gtk_layout_put(GTK_LAYOUT(l->layout), f, p->x, p->y);
         t->fields = g_list_append(t->fields, f);
         return;
     }
     if (kind == 5)
     {
+        if(g_str_has_prefix(p->hint,"blob:glacier/")){
+            const char *index=p->hint+strlen("blob:glacier/");
+            if(index[0]>='1'&&index[0]<='4'&&!index[1])
+                video_widget(t,l->layout,p->hint,p->x,p->y,p->w,p->h,index[0]-'0',p->id&1,p->id&2);
+            return;
+        }
         char *url = resolve(t, p->hint);
         if (*p->hint && url && http(url))
-            video_widget(t, l->layout, url, p->x, p->y, p->w, p->h);
+            video_widget(t, l->layout, url, p->x, p->y, p->w, p->h,0,TRUE,TRUE);
         g_free(url);
         return;
     }
-    if (kind != 4 && !*p->text && !*p->bg && !p->id && !*p->url)
+    if (kind != 4 && kind != 9 && !*p->text && !*p->bg && !p->id && !*p->url)
         return;
     Element *e = g_new0(Element, 1);
     e->p = *p;
@@ -312,27 +366,22 @@ void scene_item(Tab *t, const Paint *p)
             t->vectors++;
         }
     }
-    if (kind == 3 && images && t->image_count < 12)
+    if (kind == 9 && images && t->vectors < 64)
+    {
+        g_autofree char *u = resolve(t, p->hint);
+        if (u && (image_allowed(t, u) || public_image_allowed(t->url, u))) {
+            e->preview = g_strdup(u);
+            t->vectors++;
+        }
+    }
+    if (kind == 3 && images && *p->url && t->image_count < 12)
     {
         char *u = resolve(t, p->url);
-        GUri *a = g_uri_parse(t->url, 0, NULL), *z = u ? g_uri_parse(u, 0, NULL) : NULL;
-        if (a && z && g_uri_get_host(a) && g_uri_get_host(z) &&
-            !g_ascii_strcasecmp(g_uri_get_host(a), g_uri_get_host(z)) && g_uri_get_port(a) == g_uri_get_port(z) &&
-            !strcmp(g_uri_get_scheme(a), g_uri_get_scheme(z)))
+        if (u && (image_allowed(t, u) || public_image_allowed(t->url, u)))
         {
-            GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(t->view));
-            GtkTextIter it;
-            gtk_text_buffer_get_end_iter(b, &it);
-            GtkTextMark *m = gtk_text_buffer_create_mark(b, NULL, &it, TRUE);
-            g_object_set_data(G_OBJECT(m), "element", e);
-            g_object_set_data(G_OBJECT(m), "area", l->area);
-            request(t, u, m);
+            e->preview = g_strdup(u);
             t->image_count++;
         }
-        if (a)
-            g_uri_unref(a);
-        if (z)
-            g_uri_unref(z);
         g_free(u);
     }
 }
@@ -341,6 +390,7 @@ static gboolean resize_scene(gpointer data)
 {
     Tab *t = data;
     t->resize_timer = 0;
+    t->resize_pending = t->streaming && !t->page;
     if (!t->scene || !t->page || !gtk_widget_get_mapped(t->box))
         return G_SOURCE_REMOVE;
     GHashTable *values = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
@@ -362,7 +412,6 @@ static gboolean resize_scene(gpointer data)
     video_detach(t);
     gtk_widget_destroy(t->scene);
     t->scene = NULL;
-    gtk_text_view_set_buffer(GTK_TEXT_VIEW(t->view), NULL);
     page_reflow(t->page, t);
     video_prune(t);
     if (t->scene)

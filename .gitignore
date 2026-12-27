@@ -46,3 +46,8 @@ auth.json
 config.local.*
 /screenshots/
 *.jar
+
+/.instructions/
+/AGENTS.md
+__pycache__/
+*.pyc

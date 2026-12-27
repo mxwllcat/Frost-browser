@@ -12,6 +12,8 @@ struct Paint {
     radius: i32,
     flags: i32,
     id: u32,
+    clip: [i32; 4],
+    cover: i32,
     text: *const c_char,
     fg: *const c_char,
     bg: *const c_char,
@@ -40,6 +42,50 @@ pub fn px(v: &str, em: f32) -> Option<f32> {
     }
     None
 }
+fn flex_number(s: &str) -> Option<f32> {
+    s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.)
+}
+fn apply_flex(style: &mut Style, value: &str, font: f32) {
+    let parts: Vec<_> = value.split_whitespace().collect();
+    let (grow, shrink, basis) = match parts.as_slice() {
+        ["none"] => (0., 0., auto()),
+        ["initial"] => (0., 1., auto()),
+        [basis] if flex_number(basis).is_none() => (1., 1., dimension(basis, font)),
+        [grow, rest @ ..] => {
+            let Some(grow) = flex_number(grow) else {
+                return;
+            };
+            match rest {
+                [] => (grow, 1., percent(0_f32)),
+                [v] => match flex_number(v) {
+                    Some(shrink) => (grow, shrink, percent(0_f32)),
+                    None => (grow, 1., dimension(v, font)),
+                },
+                [shrink, basis] => {
+                    let Some(shrink) = flex_number(shrink) else {
+                        return;
+                    };
+                    (grow, shrink, dimension(basis, font))
+                }
+                _ => return,
+            }
+        }
+        _ => return,
+    };
+    style.flex_grow = grow;
+    style.flex_shrink = shrink;
+    style.flex_basis = basis;
+}
+#[test]
+fn flex_keeps_basis_when_growth_is_zero() {
+    let mut style = Style::default();
+    apply_flex(&mut style, "0 1 560px", 16.);
+    assert_eq!(style.flex_grow, 0.);
+    assert_eq!(style.flex_basis, length(560_f32));
+    apply_flex(&mut style, "2 0 50%", 16.);
+    assert_eq!(style.flex_shrink, 0.);
+    assert_eq!(style.flex_basis, percent(0.5_f32));
+}
 fn dimension<T: FromLength + FromPercent + TaffyAuto>(v: &str, em: f32) -> T {
     if let Some(n) = px(v, em) {
         length(n)
@@ -51,6 +97,17 @@ fn dimension<T: FromLength + FromPercent + TaffyAuto>(v: &str, em: f32) -> T {
         percent((n / 100.).clamp(0., 10.))
     } else {
         auto()
+    }
+}
+fn padding_value(v: &str, font: f32) -> LengthPercentage {
+    if let Some(p) = v
+        .strip_suffix('%')
+        .and_then(|p| p.parse::<f32>().ok())
+        .filter(|p| p.is_finite())
+    {
+        percent((p / 100.).clamp(0., 10.))
+    } else {
+        length(px(v, font).unwrap_or(0.).max(0.))
     }
 }
 fn sides(v: &str) -> [&str; 4] {
@@ -124,6 +181,7 @@ struct Font {
     flags: i32,
     fg: String,
     upper: bool,
+    nowrap: bool,
 }
 #[derive(Default)]
 struct BoxNode {
@@ -132,6 +190,13 @@ struct BoxNode {
     bg: String,
     href: String,
     hint: String,
+    columns: usize,
+    flex_row: bool,
+    flex_container: bool,
+    translation: [f32; 4],
+    clip_x: bool,
+    clip_y: bool,
+    cover: bool,
     uid: u32,
     kind: i32,
     radius: i32,
@@ -154,6 +219,42 @@ struct Scene<'a> {
     tree: TaffyTree<usize>,
     boxes: Vec<BoxNode>,
     height: f32,
+}
+fn translation(value: &str, font: f32) -> [f32; 4] {
+    let Some((name, args)) = value.strip_suffix(')').and_then(|v| v.split_once('(')) else {
+        return [0.; 4];
+    };
+    let axis = |v: &str| {
+        let v = v.trim();
+        let pct = v
+            .strip_suffix('%')
+            .and_then(|p| p.parse::<f32>().ok())
+            .filter(|p| p.is_finite())
+            .unwrap_or_default();
+        (
+            px(v, font).unwrap_or_default(),
+            (pct / 100.).clamp(-100., 100.),
+        )
+    };
+    let ((x, w), (y, h)) = match name {
+        "translateY" => ((0., 0.), axis(args)),
+        "translateX" => (axis(args), (0., 0.)),
+        "translate" => {
+            let (x, y) = args.split_once(',').unwrap_or((args, "0"));
+            (axis(x), axis(y))
+        }
+        _ => return [0.; 4],
+    };
+    [x, w, y, h]
+}
+impl BoxNode {
+    fn origin(&self, l: &Layout, left: f32, top: f32) -> (f32, f32) {
+        let [x, w, y, h] = self.translation;
+        (
+            left + l.location.x + x + w * l.size.width,
+            top + l.location.y + y + h * l.size.height,
+        )
+    }
 }
 impl Scene<'_> {
     fn build(&mut self, i: usize, parent: usize, depth: usize) -> Option<NodeId> {
@@ -198,8 +299,10 @@ impl Scene<'_> {
         if get("display") == "none" || get("max-height") == "0" || get("opacity") == "0" {
             return None;
         }
-        if get("position") == "absolute" && tag == "span" && self.rows[parent][1] == "label" {
-            return None;
+        // Positioned descendants do not take a share of the flex line.
+        // Taffy uses the containing box for both absolute and fixed here.
+        if matches!(get("position"), "absolute" | "fixed") {
+            st.position = Position::Absolute;
         }
         let font = b.font.size;
         if tag == "#text" {
@@ -237,6 +340,11 @@ impl Scene<'_> {
             }
             if matches!(tag, "input" | "textarea") {
                 b.uid = strval(&a["data-frost"]).parse().unwrap_or(0);
+                b.columns = strval(&a["size"])
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .unwrap_or(20);
                 b.kind = if a["type"] == "password" { 2 } else { 1 };
                 b.text = strval(&a["value"]).into();
                 b.hint = strval(&a["placeholder"]).into();
@@ -270,10 +378,11 @@ impl Scene<'_> {
                     .unwrap_or_default();
                 b.bg = "#e9edf1".into();
             }
-            if matches!(tag, "svg" | "canvas" | "video") {
+            if matches!(tag, "svg" | "canvas" | "video" | "audio") {
                 let (w, h) = match tag {
                     "svg" => (24., 24.),
                     "video" => (480., 270.),
+                    "audio" => (300., 44.),
                     _ => (300., 150.),
                 };
                 let dim = |key: &str, default: f32| {
@@ -286,8 +395,12 @@ impl Scene<'_> {
                 st.size.width = length(dim("width", w));
                 st.size.height = length(dim("height", h));
                 st.max_size.width = percent(1_f32);
-                if tag == "video" {
+                if matches!(tag, "audio" | "video") {
                     b.kind = 5;
+                    if strval(&a["src"]).starts_with("blob:glacier/") {
+                        b.uid = (a.get("controls").is_some() as u32)
+                            | (u32::from(a.get("data-frost-paused").is_some()) << 1)
+                    }
                     b.hint = strval(&a["src"]).into();
                 } else {
                     b.kind = 4;
@@ -311,9 +424,25 @@ impl Scene<'_> {
             }
             if tag == "img" {
                 b.kind = 3;
-                b.href = strval(&a["src"]).into();
-                st.size.width = length(64_f32);
-                st.size.height = length(64_f32);
+                let mut src = strval(&a["src"]);
+                if src.is_empty() {
+                    src = strval(&a["srcset"])
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches(',');
+                }
+                b.href = src.into();
+                let dimension_attr = |key: &str| {
+                    strval(&a[key])
+                        .parse::<u32>()
+                        .ok()
+                        .map(|n| n.min(8192) as f32)
+                };
+                let width =
+                    dimension_attr("width").unwrap_or(if b.href.is_empty() { 0. } else { 64. });
+                st.size.width = length(width);
+                st.size.height = length(dimension_attr("height").unwrap_or(width));
             }
             if tag == "br" {
                 st.size.width = percent(1_f32);
@@ -339,7 +468,38 @@ impl Scene<'_> {
                 st.gap.width = length(4_f32);
                 st.align_items = Some(AlignItems::Center);
             }
-            if matches!(get("display"), "flex" | "inline-flex") {
+            // Approximate a single inline formatting line without turning
+            // block children into flex items when white-space is inherited.
+            let inline_line = matches!(get("display"), "" | "block" | "inline-block" | "inline")
+                && (get("white-space") == "nowrap"
+                    || (get("white-space").is_empty() && b.font.nowrap))
+                && self.children[i].iter().all(|&j| {
+                    let child = &self.rows[j];
+                    let display = strval(&child[2]["style"])
+                        .split(';')
+                        .rev()
+                        .filter_map(|s| s.split_once(':'))
+                        .find(|(k, _)| k.trim() == "display")
+                        .map(|(_, v)| v.trim());
+                    match display {
+                        Some(v) => v.starts_with("inline") || v == "none",
+                        None => matches!(
+                            strval(&child[1]),
+                            "#text"
+                                | "span"
+                                | "img"
+                                | "a"
+                                | "strong"
+                                | "em"
+                                | "small"
+                                | "b"
+                                | "i"
+                                | "button"
+                                | "input"
+                        ),
+                    }
+                });
+            if inline_line || matches!(get("display"), "flex" | "inline-flex") {
                 st.flex_direction = FlexDirection::Row;
                 st.flex_wrap = FlexWrap::NoWrap;
                 st.gap.width = length(0_f32);
@@ -367,6 +527,9 @@ impl Scene<'_> {
             if get("display") == "flex" && get("flex-direction").starts_with("column") {
                 st.flex_direction = FlexDirection::Column
             }
+            b.flex_container = matches!(get("display"), "flex" | "inline-flex");
+            let flex_item = depth > 0 && self.boxes[parent].flex_container;
+            let mut mask = None;
             for decl in css.split(';') {
                 let Some((k, v)) = decl.split_once(':') else {
                     continue;
@@ -374,6 +537,20 @@ impl Scene<'_> {
                 let v = v.trim();
                 let n = px(v, font).unwrap_or(0.);
                 match k.trim() {
+                    "mask" | "mask-image" => {
+                        mask = v
+                            .strip_prefix("url(")
+                            .and_then(|v| v.split_once(')'))
+                            .map(|(url, _)| url.trim().trim_matches(['\'', '"']));
+                    }
+                    "transform" => b.translation = translation(v, font),
+                    "aspect-ratio" => {
+                        let (w, h) = v.split_once('/').unwrap_or((v, "1"));
+                        st.aspect_ratio = flex_number(w.trim())
+                            .zip(flex_number(h.trim()))
+                            .map(|(w, h)| w / h)
+                            .filter(|r| r.is_finite() && *r > 0.);
+                    }
                     "font-size" => {
                         if n > 0. {
                             b.font.size = n.clamp(10., 82.)
@@ -387,6 +564,7 @@ impl Scene<'_> {
                         }
                     }
                     "text-decoration" if v == "none" => b.font.flags &= !2,
+                    "white-space" => b.font.nowrap = matches!(v, "nowrap" | "pre"),
                     "text-transform" => b.font.upper = v == "uppercase",
                     "text-align" => {
                         b.font.flags &= !12;
@@ -396,7 +574,9 @@ impl Scene<'_> {
                             _ => 0,
                         };
                     }
-                    "color" if !matches!(v, "inherit" | "currentColor") => b.font.fg = v.into(),
+                    "color" if v != "inherit" && !v.eq_ignore_ascii_case("currentcolor") => {
+                        b.font.fg = v.into()
+                    }
                     "background" | "background-color" if v != "transparent" && v != "none" => {
                         b.bg = v.into()
                     }
@@ -407,6 +587,19 @@ impl Scene<'_> {
                         )
                         .unwrap_or(0.) as i32
                     }
+                    "inset" if !get("position").is_empty() => {
+                        let [top, right, bottom, left] = sides(v).map(|s| dimension(s, font));
+                        st.inset = Rect {
+                            top,
+                            right,
+                            bottom,
+                            left,
+                        }
+                    }
+                    "left" if !get("position").is_empty() => st.inset.left = dimension(v, font),
+                    "right" if !get("position").is_empty() => st.inset.right = dimension(v, font),
+                    "top" if !get("position").is_empty() => st.inset.top = dimension(v, font),
+                    "bottom" if !get("position").is_empty() => st.inset.bottom = dimension(v, font),
                     "width" => st.size.width = dimension(v, font),
                     "height" => st.size.height = dimension(v, font),
                     "min-width" => st.min_size.width = dimension(v, font),
@@ -423,8 +616,7 @@ impl Scene<'_> {
                         }
                     }
                     "padding" => {
-                        let [top, right, bottom, left] =
-                            sides(v).map(|s| length(px(s, font).unwrap_or(0.).max(0.)));
+                        let [top, right, bottom, left] = sides(v).map(|s| padding_value(s, font));
                         st.padding = Rect {
                             top,
                             right,
@@ -432,10 +624,10 @@ impl Scene<'_> {
                             left,
                         }
                     }
-                    "padding-left" => st.padding.left = length(n),
-                    "padding-right" => st.padding.right = length(n),
-                    "padding-top" => st.padding.top = length(n),
-                    "padding-bottom" => st.padding.bottom = length(n),
+                    "padding-left" => st.padding.left = padding_value(v, font),
+                    "padding-right" => st.padding.right = padding_value(v, font),
+                    "padding-top" => st.padding.top = padding_value(v, font),
+                    "padding-bottom" => st.padding.bottom = padding_value(v, font),
                     "margin-left" => st.margin.left = dimension(v, font),
                     "margin-right" => st.margin.right = dimension(v, font),
                     "margin-top" => st.margin.top = dimension(v, font),
@@ -448,7 +640,7 @@ impl Scene<'_> {
                     }
                     "row-gap" => st.gap.height = length(n),
                     "column-gap" => st.gap.width = length(n),
-                    "flex-direction" => {
+                    "flex-direction" if b.flex_container || st.display == Display::Grid => {
                         st.flex_direction = match v {
                             "column" => FlexDirection::Column,
                             "row-reverse" => FlexDirection::RowReverse,
@@ -456,40 +648,35 @@ impl Scene<'_> {
                             _ => FlexDirection::Row,
                         }
                     }
-                    "flex-wrap" => {
+                    "flex-wrap" if b.flex_container || st.display == Display::Grid => {
                         st.flex_wrap = if v == "wrap" {
                             FlexWrap::Wrap
                         } else {
                             FlexWrap::NoWrap
                         }
                     }
-                    "flex" | "flex-grow" => {
-                        st.flex_grow = if v == "auto" {
-                            1.
-                        } else {
-                            v.split_whitespace()
-                                .next()
-                                .and_then(|v| v.parse::<f32>().ok())
-                                .filter(|x| x.is_finite())
-                                .unwrap_or(0.)
-                                .clamp(0., 100.)
-                        };
-                        if v == "none" {
-                            st.flex_shrink = 0.
-                        } else if k == "flex" && st.flex_grow > 0. && v != "auto" {
-                            st.flex_basis = length(0_f32);
-                            st.flex_shrink = 1.
+                    "flex" if flex_item => apply_flex(&mut st, v, font),
+                    "flex-basis" if flex_item => st.flex_basis = dimension(v, font),
+                    "flex-grow" if flex_item => {
+                        if let Some(value) = flex_number(v) {
+                            st.flex_grow = value
                         }
                     }
-                    "flex-shrink" if v == "0" => st.flex_shrink = 0.,
-                    "align-items" => st.align_items = align(v),
-                    "align-self" => st.align_self = align(v),
+                    "flex-shrink" if flex_item => {
+                        if let Some(value) = flex_number(v) {
+                            st.flex_shrink = value
+                        }
+                    }
+                    "align-items" if b.flex_container || st.display == Display::Grid => {
+                        st.align_items = align(v)
+                    }
+                    "align-self" if flex_item => st.align_self = align(v),
                     "justify-items" => st.justify_items = align(v),
                     "place-items" => {
                         st.align_items = align(v);
                         st.justify_items = align(v)
                     }
-                    "justify-content" => {
+                    "justify-content" if b.flex_container || st.display == Display::Grid => {
                         st.justify_content = match v {
                             "center" => Some(JustifyContent::Center),
                             "flex-end" | "end" => Some(JustifyContent::FlexEnd),
@@ -498,14 +685,42 @@ impl Scene<'_> {
                             _ => None,
                         }
                     }
-                    "overflow-y" | "overflow" if matches!(v, "auto" | "scroll") => {
-                        b.scroll = true;
-                        b.end = a["data-frost-end"] == "1";
-                        st.min_size.height = length(0_f32);
-                        st.overflow.y = taffy::style::Overflow::Scroll;
+                    "object-fit" => b.cover = v == "cover",
+                    "overflow-x" => b.clip_x = matches!(v, "hidden" | "clip"),
+                    "overflow-y" | "overflow" if tag != "body" => {
+                        // A later declaration can undo scrolling. Do not retain a
+                        // zero-height clipping layer from an overridden rule.
+                        let axis = v.split_whitespace().last().unwrap_or("");
+                        b.scroll = matches!(axis, "auto" | "scroll");
+                        b.clip_y = matches!(axis, "hidden" | "clip");
+                        if k.trim() == "overflow" {
+                            b.clip_x =
+                                matches!(v.split_whitespace().next(), Some("hidden" | "clip"));
+                        }
                     }
                     _ => {}
                 }
+            }
+            if get("box-sizing") == "content-box"
+                || (get("box-sizing").is_empty()
+                    && !matches!(tag, "input" | "button" | "select" | "textarea" | "table"))
+            {
+                st.box_sizing = BoxSizing::ContentBox;
+            }
+            // A single image mask on an empty box clips the solid background.
+            if let Some(url) = mask.filter(|u| !u.is_empty() && !u.starts_with('#')) {
+                if b.kind == 0 && self.children[i].is_empty() && !b.bg.is_empty() {
+                    b.kind = 9;
+                    b.hint = url.to_owned();
+                    if !b.bg.eq_ignore_ascii_case("currentcolor") {
+                        b.font.fg = b.bg.clone();
+                    }
+                    b.bg.clear();
+                }
+            }
+            if b.scroll {
+                b.end = a["data-frost-end"] == "1";
+                st.overflow.y = taffy::style::Overflow::Scroll;
             }
             if get("width").is_empty()
                 && get("max-width").ends_with("px")
@@ -515,6 +730,9 @@ impl Scene<'_> {
             }
             if get("place-items") == "center" {
                 b.font.flags |= 4
+            }
+            if tag == "body" && get("min-height").is_empty() {
+                st.min_size.height = length(self.height)
             }
             if tag == "body" && get("height").is_empty() {
                 st.size.height = auto();
@@ -556,7 +774,7 @@ impl Scene<'_> {
             {
                 st.justify_content = Some(JustifyContent::Center)
             }
-            if b.kind == 3 && get("height").is_empty() {
+            if b.kind == 3 && get("height").is_empty() && a.get("height").is_none() {
                 st.size.height = st.size.width
             }
             if b.kind == 0 && b.text.is_empty() && self.children[i].len() == 1 {
@@ -572,13 +790,28 @@ impl Scene<'_> {
         if b.font.fg == "inherit" {
             b.font.fg = "#20252b".into()
         }
+        // Taffy measures an auto-sized row from its children's preferred
+        // widths. Include definite flex bases in this intrinsic measurement.
+        if depth > 0
+            && self.boxes[parent].flex_row
+            && st.size.width.is_auto()
+            && st.flex_basis.into_option().is_some_and(|v| v > 0.)
+        {
+            st.size.width = st.flex_basis;
+        }
+        b.flex_row = st.display == Display::Flex
+            && matches!(
+                st.flex_direction,
+                FlexDirection::Row | FlexDirection::RowReverse
+            );
         let leaf = !b.text.is_empty() || b.kind != 0;
         self.boxes[i] = b;
         if leaf {
             return self.tree.new_leaf_with_context(st, i).ok();
         }
         let mut ids = vec![];
-        for j in self.children[i].clone() {
+        for child in 0..self.children[i].len() {
+            let j = self.children[i][child];
             if let Some(id) = self.build(j, i, depth + 1) {
                 ids.push(id)
             }
@@ -589,14 +822,32 @@ impl Scene<'_> {
     }
 }
 impl Scene<'_> {
-    fn paint(&self, ui: Ptr, id: NodeId, left: f32, top: f32) {
+    const UNCLIPPED: [i32; 4] = [-120000, -120000, 240000, 240000];
+    fn paint(&self, ui: Ptr, id: NodeId, left: f32, top: f32, clip: [i32; 4]) {
         let l = self.tree.layout(id).unwrap();
         let b = &self.boxes[*self.tree.get_node_context(id).unwrap()];
-        let x = left + l.location.x;
-        let y = top + l.location.y;
+        let (x, y) = b.origin(l, left, top);
         let w = l.size.width;
         let h = l.size.height;
-        if w <= 0. || h <= 0. || x.abs() > 120000. || y.abs() > 120000. {
+        if x.abs() > 120000. || y.abs() > 120000. {
+            return;
+        }
+        let mut inner = clip;
+        if b.clip_x {
+            inner[0] = inner[0].max(x as i32);
+            inner[2] = inner[2].min((x + w) as i32)
+        }
+        if b.clip_y {
+            inner[1] = inner[1].max(y as i32);
+            inner[3] = inner[3].min((y + h) as i32)
+        }
+        if w <= 0. || h <= 0. {
+            // Absolutely positioned children can extend outside an empty wrapper.
+            if !b.scroll {
+                for child in self.tree.children(id).unwrap() {
+                    self.paint(ui, child, x, y, inner)
+                }
+            }
             return;
         }
         let text = c(&b.text);
@@ -613,10 +864,16 @@ impl Scene<'_> {
             radius: b.radius,
             flags: b.font.flags,
             id: b.uid,
+            clip,
+            cover: i32::from(b.cover),
             text: text.as_ptr(),
             fg: fg.as_ptr(),
             bg: bg.as_ptr(),
-            url: url.as_ptr(),
+            url: if b.kind == 3 {
+                c"".as_ptr()
+            } else {
+                url.as_ptr()
+            },
             hint: hint.as_ptr(),
         };
         // Paint backgrounds before entering a scrolling child coordinate system.
@@ -625,9 +882,13 @@ impl Scene<'_> {
         unsafe { scene_item(ui, &p) }
         if !b.text.is_empty() || b.kind > 0 {
             p.text = content;
+            p.url = url.as_ptr();
             p.bg = c"".as_ptr();
             p.flags |= 16 | (b.kind << 8);
             if b.kind == 0 {
+                if b.font.nowrap {
+                    p.flags |= 128;
+                }
                 p.x += l.padding.left as i32;
                 p.y += l.padding.top as i32;
                 p.w -= (l.padding.left + l.padding.right) as i32;
@@ -649,6 +910,7 @@ impl Scene<'_> {
                 child,
                 if b.scroll { 0. } else { x },
                 if b.scroll { 0. } else { y },
+                if b.scroll { Self::UNCLIPPED } else { inner },
             )
         }
         if b.scroll {
@@ -659,18 +921,50 @@ impl Scene<'_> {
 }
 pub fn draw(ui: Ptr, rows: &[V]) -> bool {
     if rows.is_empty()
-        || rows.len() > 3000
+        || rows.len() > 16000
         || !rows.iter().any(|r| {
             let css = strval(&r[2]["style"]);
             css.contains("display:flex")
                 || css.contains("display:grid")
-                || matches!(strval(&r[1]), "svg" | "canvas" | "video")
+                || matches!(strval(&r[1]), "svg" | "canvas" | "video" | "audio")
         })
     {
         return false;
     }
     let w = unsafe { viewport(ui, 0) }.clamp(300, 8192);
     let h = unsafe { viewport(ui, 1) }.clamp(180, 8192);
+    let Some((scene, root)) = layout(ui, rows, w, h) else {
+        return false;
+    };
+    unsafe { scene_open(ui, w, h) }
+    scene.paint(ui, root, 0., 0., Scene::UNCLIPPED);
+    unsafe { scene_close(ui) }
+    true
+}
+
+// Worker measurements share the painter's box model and text metrics.
+// No GTK widgets exist in a worker. text_extent uses a Pango context there.
+pub fn rectangles(rows: &[V], w: i32, h: i32) -> Vec<[f32; 4]> {
+    let mut rects = vec![[0.; 4]; rows.len()];
+    if let Some((scene, root)) = layout(std::ptr::null_mut(), rows, w, h) {
+        let mut stack = vec![(root, 0., 0.)];
+        while let Some((id, left, top)) = stack.pop() {
+            let l = scene.tree.layout(id).unwrap();
+            let index = *scene.tree.get_node_context(id).unwrap();
+            let (x, y) = scene.boxes[index].origin(l, left, top);
+            rects[index] = [x, y, l.size.width, l.size.height];
+            for child in scene.tree.children(id).unwrap() {
+                stack.push((child, x, y));
+            }
+        }
+    }
+    rects
+}
+
+fn layout(ui: Ptr, rows: &[V], w: i32, h: i32) -> Option<(Scene<'_>, NodeId)> {
+    if rows.is_empty() {
+        return None;
+    }
     let mut scene = Scene {
         rows,
         children: vec![vec![]; rows.len()],
@@ -681,15 +975,17 @@ pub fn draw(ui: Ptr, rows: &[V]) -> bool {
     for (i, r) in rows.iter().enumerate().skip(1) {
         let parent = r[0].as_u64().unwrap_or_default() as usize;
         if parent == 0 || parent > i {
-            return false;
+            return None;
         }
         if r[1] != "#text" || !strval(&r[3]).trim().is_empty() {
-            scene.children[parent - 1].push(i)
+            if r[1] == "#before" {
+                scene.children[parent - 1].insert(0, i)
+            } else {
+                scene.children[parent - 1].push(i)
+            }
         }
     }
-    let Some(root) = scene.build(0, 0, 0) else {
-        return false;
-    };
+    let root = scene.build(0, 0, 0)?;
     let space = Size {
         width: AvailableSpace::Definite(w as f32),
         height: AvailableSpace::Definite(h as f32),
@@ -705,6 +1001,21 @@ pub fn draw(ui: Ptr, rows: &[V]) -> bool {
                 _ => 16000.,
             });
             let mut extent = [0, 0];
+            if b.columns > 0 && known.width.is_none() {
+                // A percent width is indefinite during flex intrinsic sizing.
+                // Measure one glyph instead of allocating a size-dependent string.
+                unsafe {
+                    text_extent(
+                        ui,
+                        c"0".as_ptr(),
+                        b.font.size as i32,
+                        b.font.flags,
+                        16000,
+                        extent.as_mut_ptr(),
+                    )
+                }
+                extent[0] = extent[0].saturating_mul(b.columns.min(i32::MAX as usize) as i32);
+            }
             if b.kind == 0 && !b.text.is_empty() {
                 unsafe {
                     text_extent(
@@ -712,7 +1023,11 @@ pub fn draw(ui: Ptr, rows: &[V]) -> bool {
                         c(&b.text).as_ptr(),
                         b.font.size as i32,
                         b.font.flags,
-                        width.clamp(1., 16000.) as i32,
+                        if b.font.nowrap {
+                            16000
+                        } else {
+                            width.clamp(1., 16000.) as i32
+                        },
                         extent.as_mut_ptr(),
                     )
                 }
@@ -724,12 +1039,9 @@ pub fn draw(ui: Ptr, rows: &[V]) -> bool {
         })
         .is_err()
     {
-        return false;
+        return None;
     }
-    unsafe { scene_open(ui, w, h) }
-    scene.paint(ui, root, 0., 0.);
-    unsafe { scene_close(ui) }
-    true
+    Some((scene, root))
 }
 
 #[cfg(test)]
@@ -785,4 +1097,100 @@ mod tests {
         assert_eq!(scene.tree.layout(ids[0]).unwrap().size.width, 280.);
         assert_eq!(scene.tree.layout(ids[1]).unwrap().location.x, 300.);
     }
+}
+
+#[test]
+fn absolute_layer_does_not_take_space_from_form() {
+    let rows = serde_json::json!([[0,"div",{"style":"display:flex;width:640px;height:60px"},""],[1,"div",{"style":"position:absolute;left:8px;right:8px;height:60px"},""],[1,"form",{"style":"flex:1"},""],[1,"button",{"style":"width:80px"},""]]);
+    let mut scene = Scene {
+        rows: rows.as_array().unwrap(),
+        children: vec![vec![1, 2, 3], vec![], vec![], vec![]],
+        tree: TaffyTree::new(),
+        boxes: (0..4).map(|_| BoxNode::default()).collect(),
+        height: 500.,
+    };
+    let root = scene.build(0, 0, 0).unwrap();
+    scene.tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+    let children = scene.tree.children(root).unwrap();
+    assert_eq!(scene.tree.layout(children[0]).unwrap().size.width, 624.);
+    assert_eq!(scene.tree.layout(children[1]).unwrap().size.width, 560.);
+}
+
+#[test]
+fn nested_row_preserves_preferred_basis_and_shrinks() {
+    let rows = serde_json::json!([
+        [0,"div",{"style":"display:flex;width:640px"},""],
+        [1,"div",{"style":"display:flex;min-width:0"},""],
+        [2,"span",{"style":"flex:0 1 540px;min-width:0"},""],
+        [2,"button",{"style":"width:80px;flex:none"},""]
+    ]);
+    let mut scene = Scene {
+        rows: rows.as_array().unwrap(),
+        children: vec![vec![1], vec![2, 3], vec![], vec![]],
+        tree: TaffyTree::new(),
+        boxes: (0..4).map(|_| BoxNode::default()).collect(),
+        height: 600.,
+    };
+    let root = scene.build(0, 0, 0).unwrap();
+    let row = scene.tree.children(root).unwrap()[0];
+    let child = scene.tree.children(row).unwrap()[0];
+    scene.tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+    assert_eq!(scene.tree.layout(child).unwrap().size.width, 540.);
+    let mut narrow = scene.tree.style(root).unwrap().clone();
+    narrow.size.width = length(400_f32);
+    scene.tree.set_style(root, narrow).unwrap();
+    scene.tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+    assert_eq!(scene.tree.layout(child).unwrap().size.width, 320.);
+}
+
+#[test]
+fn later_visible_overflow_removes_scrolling_and_preserves_intrinsic_height() {
+    let rows = serde_json::json!([
+        [0,"body",{},""],
+        [1,"div",{"style":"overflow-y:auto;overflow-y:visible;display:flex;flex:1;flex-basis:0px"},""],
+        [2,"section",{"style":"height:120px;width:180px"},""]
+    ]);
+    let (scene, root) = layout(std::ptr::null_mut(), rows.as_array().unwrap(), 640, 400).unwrap();
+    assert!(!scene.boxes[1].scroll);
+    let parent = scene.tree.children(root).unwrap()[0];
+    assert!(scene.tree.layout(parent).unwrap().size.height >= 120.);
+}
+
+#[test]
+fn nowrap_inline_boxes_share_a_line() {
+    let rows = serde_json::json!([
+        [0,"body",{},""],
+        [1,"div",{"style":"display:inline-block;white-space:nowrap"},""],
+        [2,"span",{"style":"display:inline-flex;width:88px;height:24px"},""],
+        [2,"span",{"style":"display:inline-flex;width:64px;height:24px"},""]
+    ]);
+    let rects = rectangles(rows.as_array().unwrap(), 640, 400);
+    assert_eq!(rects[1][3], 24.);
+    assert_eq!(rects[2][1], rects[3][1]);
+    assert_eq!(rects[3][0] - rects[2][0], 88.);
+}
+
+#[test]
+fn overridden_flex_and_empty_before_reserve_in_flow_space() {
+    let mut rows = serde_json::json!([
+        [0,"body",{},""],
+        [1,"div",{},""],
+        [2,"header",{"style":"height:40px"},""],
+        [2,"section",{},""],
+        [4,"img",{"style":"position:absolute;top:50%;transform:translateY(-50%);width:100%;height:100%"},""]
+    ]);
+    crate::css::apply(
+        &mut rows,
+        r#"
+        div { display:flex; flex-direction:row; display:block }
+        section { flex:1; position:relative }
+        section::before { content:""; display:block; padding-top:50% }
+    "#,
+        false,
+        640,
+        true,
+    );
+    let rects = rectangles(rows.as_array().unwrap(), 640, 400);
+    assert_eq!(rects[3], [0., 40., 640., 320.]);
+    assert_eq!(rects[4], rects[3]);
 }

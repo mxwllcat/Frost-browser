@@ -1,3 +1,4 @@
+#include <locale.h>
 #include "socket.h"
 #include <curl/curl.h>
 #include <glib-unix.h>
@@ -6,13 +7,14 @@
 extern int page_socket(void *);
 #include <gtk/gtk.h>
 #include <string.h>
-#ifdef WITH_WEBKIT
-#include <webkit2/webkit2.h>
-#endif
-extern void *page_start(const char *, const unsigned char *, size_t, int, int);
+extern void *page_start(const char *, const unsigned char *, size_t, int, int, int, int, const gint64 *);
+extern void page_resources(void *, void *);
+extern const void *page_snapshot(const void *);
+extern void snapshot_free(const void *);
 extern void page_draw(void *, void *);
 extern void page_free(void *);
 extern void page_field(void *, unsigned, const char *);
+extern char *page_navigation(const void *);
 extern int page_action(void *, unsigned);
 extern void render(void *, const unsigned char *, size_t);
 typedef struct
@@ -21,38 +23,43 @@ typedef struct
     struct Layer *layer;
     int image_count;
     guint resize_timer, watch, queued, tick;
-    gboolean streaming;
+    gboolean streaming, resize_pending;
     int last_width, last_height;
     char *url, *status;
     GString *log;
-    GPtrArray *history;
+    GByteArray *source;
+    GPtrArray *history, *resources;
+    gint64 started;
+    guint64 journal;
+    gsize retained;
     int pos;
-    gboolean full;
     GCancellable *cancel;
     GHashTable *tags;
     void *page;
+    const void *snapshot;
     GList *fields, *videos;
     int vectors;
     unsigned action;
 } Tab;
-static GtkWidget *win, *book, *entry, *mode, *info, *sleep_btn;
+static GtkWidget *win, *book, *entry, *info, *sleep_btn;
 static Tab *active;
 static GtkWidget *toolbar;
 extern const char *chrome_css(void);
 static void load(Tab *);
-static void go(Tab *, const char *, gboolean);
+static void go(Tab *, const char *);
+static void tools_changed(void);
 static void sync_bar(void)
 {
+    tools_changed();
     if (!active)
         return;
     gtk_entry_set_text(GTK_ENTRY(entry), active->url);
-#ifdef WITH_WEBKIT
-    gtk_button_set_label(GTK_BUTTON(mode), active->full ? "Web ▾" : "Lite ▾");
-#endif
     gtk_label_set_text(GTK_LABEL(info), active->status ? active->status : "");
 }
 static void status(Tab *t, const char *s)
 {
+    if (active == t)
+        tools_changed();
     g_free(t->status);
     t->status = g_strdup(s);
     if (t == active)
@@ -72,9 +79,31 @@ static char *resolve(Tab *t, const char *s)
     g_free(u);
     return NULL;
 }
+static gboolean image_allowed(Tab *t, const char *url)
+{
+    if (!url)
+        return FALSE;
+    GUri *a = g_uri_parse(t->url, 0, NULL), *z = g_uri_parse(url, 0, NULL);
+    gboolean allowed = a && z && g_uri_get_host(a) && g_uri_get_host(z) &&
+                       !g_ascii_strcasecmp(g_uri_get_host(a), g_uri_get_host(z)) &&
+                       g_uri_get_port(a) == g_uri_get_port(z) && !strcmp(g_uri_get_scheme(a), g_uri_get_scheme(z));
+    if (a)
+        g_uri_unref(a);
+    if (z)
+        g_uri_unref(z);
+    return allowed;
+}
+static void reset_document(Tab *t)
+{
+    GtkTextBuffer *next = gtk_text_buffer_new(NULL);
+    gtk_text_view_set_buffer(GTK_TEXT_VIEW(t->view), next);
+    g_object_unref(next);
+    g_hash_table_remove_all(t->tags);
+}
 static void request(Tab *, const char *, GtkTextMark *);
 static int column_width = 900;
 #include "blocks.h"
+#include "network.h"
 #include "panels.h"
 static gboolean dark_view(GtkWidget *);
 void emit(Tab *t, const char *text, const char *href, const char *color, int size, int flags)
@@ -89,20 +118,13 @@ void emit(Tab *t, const char *text, const char *href, const char *color, int siz
         char *u = resolve(t, text);
         if (u)
         {
-            GUri *a = g_uri_parse(t->url, 0, NULL), *z = g_uri_parse(u, 0, NULL);
-            if (a && z && g_uri_get_host(a) && g_uri_get_host(z) &&
-                !g_ascii_strcasecmp(g_uri_get_host(a), g_uri_get_host(z)) && g_uri_get_port(a) == g_uri_get_port(z) &&
-                !strcmp(g_uri_get_scheme(a), g_uri_get_scheme(z)))
+            if (image_allowed(t, u))
             {
                 GtkTextMark *mark = gtk_text_buffer_create_mark(b, NULL, &end, TRUE);
                 g_object_set_data(G_OBJECT(mark), "layout", GINT_TO_POINTER(flags));
                 request(t, u, mark);
                 gtk_text_buffer_insert(b, &end, " ", 1);
             }
-            if (a)
-                g_uri_unref(a);
-            if (z)
-                g_uri_unref(z);
             g_free(u);
         }
         return;
@@ -243,24 +265,40 @@ void page_title(Tab *t, const char *v)
 }
 void trace_line(Tab *t, const char *v)
 {
-    if (t->log->len < 16384)
-        g_string_append_printf(t->log, "%s\n", v);
+    if(g_getenv("FROST_TRACE_JS") && g_str_has_prefix(v,"MSE "))g_printerr("%s\n",v);
+    if (t->log->len > 65536)
+    {
+        char *cut = strchr(t->log->str + 16384, '\n');
+        if (cut)
+            g_string_erase(t->log, 0, cut - t->log->str + 1);
+    }
+    char *line = g_utf8_substring(v, 0, MIN(4096, g_utf8_strlen(v, -1)));
+    g_string_append_printf(t->log, "%s\n", line);
+    g_free(line);
+    if (active == t)
+        tools_changed();
 }
 typedef struct
 {
     Tab *t;
     char *url;
     GtkTextMark *mark;
+    GWeakRef area;
+    gpointer picture;
+    gboolean anonymous_image;
     void *page;
     unsigned action;
     GByteArray *data;
     GCancellable *cancel;
-    int dark, viewport;
+    int dark, viewport, height, motion;
+    gint64 start, end;
+    long version, code;
     char error[CURL_ERROR_SIZE];
 } Job;
 static void release_job(Job *j)
 {
     g_free(j->url);
+    g_weak_ref_clear(&j->area);
     g_clear_object(&j->mark);
     g_byte_array_unref(j->data);
     page_free(j->page);
@@ -296,7 +334,7 @@ static void fetch(GTask *task, gpointer src, gpointer data, GCancellable *c)
     }
     curl_easy_setopt(h, CURLOPT_URL, j->url);
     curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http,https");
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, j->mark ? 0L : 1L);
+    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, (j->picture || j->mark) ? 0L : 1L);
     curl_easy_setopt(h, CURLOPT_MAXREDIRS, 6L);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 18L);
     curl_easy_setopt(h, CURLOPT_USERAGENT, "Frost/0.1");
@@ -305,9 +343,33 @@ static void fetch(GTask *task, gpointer src, gpointer data, GCancellable *c)
     curl_easy_setopt(h, CURLOPT_WRITEDATA, j);
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, j->error);
     curl_easy_setopt(h, CURLOPT_FAILONERROR, 1L);
+    if (j->anonymous_image && frost_public_script(h) != CURLE_OK) {
+        curl_easy_cleanup(h);
+        g_task_return_boolean(task, FALSE);
+        return;
+    }
     curl_easy_setopt(h, CURLOPT_COOKIEFILE, "");
-    void *jar = profile_read(j->url, h);
+    void *jar = j->anonymous_image ? NULL : profile_read(j->url, h);
+    gint64 epoch = g_get_real_time();
+    j->start = g_get_monotonic_time();
     CURLcode result = curl_easy_perform(h);
+    if (j->anonymous_image) {
+        struct curl_header *allow = NULL;
+        char *mime = NULL;
+        curl_easy_getinfo(h, CURLINFO_CONTENT_TYPE, &mime);
+        if (!mime || g_ascii_strncasecmp(mime, "image/", 6) ||
+            curl_easy_header(h, "Access-Control-Allow-Origin", 0, CURLH_HEADER, -1, &allow) != CURLHE_OK ||
+            allow->amount != 1 || strcmp(allow->value, "*")) {
+            g_byte_array_set_size(j->data, 0);
+            result = CURLE_REMOTE_ACCESS_DENIED;
+        }
+    }
+    j->end = g_get_monotonic_time();
+    curl_off_t first_byte = 0;
+    curl_easy_getinfo(h, CURLINFO_STARTTRANSFER_TIME_T, &first_byte);
+    gint64 timing[] = {epoch / 1000, (epoch + first_byte) / 1000, (epoch + j->end - j->start) / 1000};
+    j->version = frost_http_version(h);
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &j->code);
     struct curl_slist *cookies = NULL;
     curl_easy_getinfo(h, CURLINFO_COOKIELIST, &cookies);
     GString *lines = g_string_new(NULL);
@@ -325,8 +387,8 @@ static void fetch(GTask *task, gpointer src, gpointer data, GCancellable *c)
         j->url = copy;
     }
     curl_easy_cleanup(h);
-    if (!j->mark && result == CURLE_OK && !g_cancellable_is_cancelled(c))
-        j->page = page_start(j->url, j->data->data, j->data->len, j->dark, j->viewport);
+    if (!j->picture && !j->mark && result == CURLE_OK && !g_cancellable_is_cancelled(c))
+        j->page = page_start(j->url, j->data->data, j->data->len, j->dark, j->viewport, j->height, j->motion, timing);
     g_task_return_boolean(task, result == CURLE_OK);
 }
 static void resize_image(GdkPixbufLoader *loader, int width, int height, gpointer user)
@@ -341,7 +403,12 @@ static void activate_control(GtkWidget *, Tab *);
 static void item(GtkWidget *, const char *, int, const char *);
 static gboolean context_menu(GtkWidget *, GdkEventButton *, Tab *);
 static void add_tab(void);
+static void run_action(Tab *, unsigned);
+extern void page_present(void *,Tab *);
 #include "media.h"
+#include "mse.h"
+static void queue_request(Tab *, const char *, GtkTextMark *, GtkWidget *, gpointer);
+extern int public_image_allowed(const char *, const char *);
 #include "scene.h"
 static void run_action(Tab *, unsigned);
 static gboolean wake_page(gint fd, GIOCondition cond, gpointer data)
@@ -377,10 +444,17 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
         return;
     Tab *t = j->t;
     gboolean ok = g_task_propagate_boolean(G_TASK(r), NULL);
+    if (j->end)
+        net_record(t, j->url, "GET", j->code, j->version, j->start, j->end, j->data->data, j->data->len, j->data->len);
+    if (j->page)
+        page_resources(j->page, t);
     GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(t->view));
-    if (j->mark)
+    if (j->mark || j->picture)
     {
-        if (gtk_text_mark_get_buffer(j->mark) != b)
+        g_autoptr(GtkWidget) area = g_weak_ref_get(&j->area);
+        if (j->picture && !area)
+            return;
+        if (j->mark && gtk_text_mark_get_buffer(j->mark) != b)
             return;
         if (ok)
         {
@@ -389,11 +463,11 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
             gboolean valid = gdk_pixbuf_loader_write(loader, j->data->data, j->data->len, NULL);
             valid = gdk_pixbuf_loader_close(loader, NULL) && valid;
             GdkPixbuf *p = valid ? gdk_pixbuf_loader_get_pixbuf(loader) : NULL;
-            Element *element = g_object_get_data(G_OBJECT(j->mark), "element");
+            Element *element = j->picture;
             if (p && element)
             {
                 element->image = g_object_ref(p);
-                gtk_widget_queue_draw(g_object_get_data(G_OBJECT(j->mark), "area"));
+                gtk_widget_queue_draw(area);
             }
             else if (p)
             {
@@ -406,15 +480,26 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
             }
             g_object_unref(loader);
         }
-        gtk_text_buffer_delete_mark(b, j->mark);
+        if (j->mark)
+            gtk_text_buffer_delete_mark(b, j->mark);
         return;
+    }
+    if (j->action && ok && j->page) {
+        g_autofree char *target = page_navigation(j->page);
+        if (target) {
+            go(t, target);
+            return;
+        }
     }
     gboolean live = t->streaming;
     if (live && ok && page_idle(j->page))
     {
+        page_present(j->page,t);
         t->streaming = FALSE;
         t->page = j->page;
         j->page = NULL;
+        if (t->resize_pending)
+            resize_scene(t);
         watch_page(t);
         if (t->queued)
         {
@@ -460,10 +545,9 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
     ((DocumentView *)t->view)->count = 0;
     ((DocumentView *)t->view)->center = FALSE;
     gtk_text_view_set_top_margin(GTK_TEXT_VIEW(t->view), 40);
-    gtk_text_view_set_buffer(GTK_TEXT_VIEW(t->view), NULL);
+    reset_document(t);
     gtk_widget_queue_resize(t->view);
     b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(t->view));
-    g_hash_table_remove_all(t->tags);
     gtk_widget_set_sensitive(t->view, TRUE);
     if (j->action || live)
     {
@@ -476,7 +560,12 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
         }
         t->page = j->page;
         j->page = NULL;
+        snapshot_free(t->snapshot);
+        t->snapshot = page_snapshot(t->page);
         page_draw(t->page, t);
+        page_present(t->page,t);
+        if (t == active)
+            tools_changed();
         video_prune(t);
         watch_page(t);
         if (live)
@@ -507,19 +596,26 @@ static void ready(GObject *o, GAsyncResult *r, gpointer ctx)
     }
     if (!ok)
     {
-        status(t, "Ошибка загрузки · лимит Lite 2 МиБ");
+        trace_line(t, j->error);
+        status(t, "Ошибка загрузки · лимит Glacier 2 МиБ");
         gtk_text_buffer_set_text(b, j->error, -1);
         return;
     }
     g_free(t->url);
     t->url = g_strdup(j->url);
+    t->source = g_byte_array_ref(j->data);
     if (active == t)
         sync_bar();
     if (j->page)
     {
         t->page = j->page;
         j->page = NULL;
+        snapshot_free(t->snapshot);
+        t->snapshot = page_snapshot(t->page);
         page_draw(t->page, t);
+        page_present(t->page,t);
+        if (t == active)
+            tools_changed();
         video_prune(t);
         watch_page(t);
     }
@@ -540,15 +636,24 @@ static gboolean dark_view(GtkWidget *w)
 }
 static void request(Tab *t, const char *u, GtkTextMark *m)
 {
+    queue_request(t, u, m, NULL, NULL);
+}
+static void queue_request(Tab *t, const char *u, GtkTextMark *m, GtkWidget *area, gpointer picture)
+{
     Job *j = g_new0(Job, 1);
+    g_weak_ref_init(&j->area, area);
+    j->picture = picture;
+    j->anonymous_image = picture && !image_allowed(t, u);
     j->t = t;
+    j->motion = motion;
     j->dark = dark_view(t->view);
+    j->height = viewport(t, 1);
     j->viewport = gtk_widget_get_allocated_width(win);
     if (j->viewport < 100)
         j->viewport = 1060;
     j->url = g_strdup(u);
     j->mark = m ? g_object_ref(m) : NULL;
-    if (!m && t->page)
+    if (!picture && !m && t->page)
     {
         j->page = t->page;
         t->page = NULL;
@@ -571,6 +676,12 @@ static void activate_control(GtkWidget *w, Tab *t)
 }
 static void run_action(Tab *t, unsigned id)
 {
+    if (id == G_MAXUINT)
+    {
+        if (!t->page) return;
+        page_toggle(t->page, 0);
+        id = 0;
+    }
     if (t->tick)
     {
         g_source_remove(t->tick);
@@ -591,6 +702,8 @@ static void run_action(Tab *t, unsigned id)
     for (GList *l = t->fields; l; l = l->next)
     {
         GtkWidget *f = l->data;
+        if (GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(f), "id")) == G_MAXUINT)
+            continue;
         page_field(t->page, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(f), "id")), gtk_entry_get_text(GTK_ENTRY(f)));
     }
 
@@ -611,10 +724,10 @@ void control(Tab *t, unsigned id, int kind, const char *value, const char *hint,
     anchor_style(v, &end, flags);
     GtkWidget *w = kind == 3 ? gtk_button_new_with_label(value) : gtk_entry_new();
     g_object_set_data(G_OBJECT(w), "id", GUINT_TO_POINTER(id));
-    if (kind == 3)
-        g_signal_connect(w, "clicked", G_CALLBACK(activate_control), t);
-    else
+    g_signal_connect(w, kind == 3 ? "clicked" : "activate", G_CALLBACK(activate_control), t);
+    if (kind != 3)
     {
+        gtk_widget_set_name(w, "web-field");
         gtk_entry_set_visibility(GTK_ENTRY(w), kind != 2);
         gtk_entry_set_placeholder_text(GTK_ENTRY(w), hint);
         gtk_entry_set_width_chars(GTK_ENTRY(w), 32);
@@ -634,7 +747,7 @@ static void menu_link(GtkMenuItem *item, gpointer arg)
     else
     {
         add_tab();
-        go(active, url, FALSE);
+        go(active, url);
     }
 }
 static void item(GtkWidget *menu, const char *name, int code, const char *url)
@@ -697,32 +810,15 @@ static gboolean click(GtkWidget *w, GdkEventButton *e, Tab *t)
     g_slist_free(tags);
     if (u)
     {
-        go(t, u, t->full);
+        go(t, u);
         g_free(u);
         return TRUE;
     }
     return FALSE;
 }
-#ifdef WITH_WEBKIT
-static void changed(WebKitWebView *v, GParamSpec *p, Tab *t)
-{
-    if (GTK_WIDGET(v) != t->view)
-        return;
-    const char *u = webkit_web_view_get_uri(v), *title = webkit_web_view_get_title(v);
-    if (title)
-        gtk_label_set_text(GTK_LABEL(t->label), title);
-    if (u && strcmp(t->url, u))
-    {
-        g_free(t->url);
-        t->url = g_strdup(u);
-        if (t == active)
-            sync_bar();
-    }
-    status(t, webkit_web_view_is_loading(v) ? "Web   /   Загрузка…" : "Web   /   WebKitGTK   ·   Ctrl+F12 — инспектор");
-}
-#endif
 static void discard(Tab *t)
 {
+    net_reset(t);
     if (t->resize_timer)
     {
         g_source_remove(t->resize_timer);
@@ -735,7 +831,10 @@ static void discard(Tab *t)
     }
     if (t->watch)
         g_source_remove(t->watch);
-    t->watch = t->queued = t->streaming = 0;
+    t->watch = t->queued = t->streaming = t->resize_pending = 0;
+    g_clear_pointer(&t->source, g_byte_array_unref);
+    snapshot_free(t->snapshot);
+    t->snapshot = NULL;
     page_free(t->page);
     t->page = NULL;
     g_list_free(t->fields);
@@ -763,20 +862,6 @@ static void load(Tab *t)
     g_string_truncate(t->log, 0);
     gtk_label_set_text(GTK_LABEL(t->label), *t->url ? t->url : "Новая вкладка");
     status(t, "Загрузка…");
-#ifdef WITH_WEBKIT
-    if (t->full && *t->url)
-    {
-        t->view = webkit_web_view_new();
-        WebKitWebView *v = WEBKIT_WEB_VIEW(t->view);
-        webkit_settings_set_enable_developer_extras(webkit_web_view_get_settings(v), TRUE);
-        g_signal_connect(v, "notify::uri", G_CALLBACK(changed), t);
-        g_signal_connect(v, "notify::title", G_CALLBACK(changed), t);
-        g_signal_connect(v, "notify::is-loading", G_CALLBACK(changed), t);
-        gtk_box_pack_start(GTK_BOX(t->box), t->view, TRUE, TRUE, 0);
-        webkit_web_view_load_uri(v, t->url);
-    }
-    else
-#endif
     {
         GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
         gtk_box_pack_start(GTK_BOX(t->box), scroll, TRUE, TRUE, 0);
@@ -817,50 +902,25 @@ static void load(Tab *t)
             emit(t, "Википедия", "https://ru.wikipedia.org/", "", 16, 1);
             emit(t, "     ·     ", "", "", 16, 0);
             emit(t, "Rust", "https://www.rust-lang.org/", "", 16, 1);
-#ifdef WITH_WEBKIT
-            emit(t, "     ·     ", "", "", 16, 0);
-            emit(t, "YouTube", "https://www.youtube.com/", "", 16, 1);
-            emit(t, "     ·     ", "", "", 16, 0);
-            emit(t, "ChatGPT", "https://chatgpt.com/", "", 16, 1);
-#endif
         }
     }
     gtk_widget_show_all(t->box);
     if (active == t)
         sync_bar();
 }
-static gboolean dynamic(const char *u)
-{
-#ifndef WITH_WEBKIT
-    return FALSE;
-#else
-    GUri *g = g_uri_parse(u, 0, NULL);
-    if (!g)
-        return FALSE;
-    const char *h = g_uri_get_host(g);
-    gboolean result = h && (!g_ascii_strcasecmp(h, "chatgpt.com") || !g_ascii_strcasecmp(h, "youtube.com") ||
-                            g_str_has_suffix(h, ".youtube.com") || !g_ascii_strcasecmp(h, "youtu.be"));
-    g_uri_unref(g);
-    return result;
-#endif
-}
-static void go(Tab *t, const char *u, gboolean full)
+static void go(Tab *t, const char *u)
 {
     if (*u && !http(u))
     {
         status(t, "Поддерживаются только HTTP и HTTPS");
         return;
     }
-#ifndef WITH_WEBKIT
-    full = FALSE;
-#endif
     char *copy = g_strdup(u);
     g_ptr_array_set_size(t->history, t->pos + 1);
-    g_ptr_array_add(t->history, g_strconcat(full || dynamic(copy) ? "W" : "L", copy, NULL));
+    g_ptr_array_add(t->history, g_strdup(copy));
     t->pos++;
     g_free(t->url);
     t->url = copy;
-    t->full = full || dynamic(copy);
     load(t);
 }
 static void enter(GtkEntry *e)
@@ -868,20 +928,20 @@ static void enter(GtkEntry *e)
     char *q = g_strdup(gtk_entry_get_text(e));
     g_strstrip(q);
     if (!*q || http(q))
-        go(active, q, active->full);
+        go(active, q);
     else if (strstr(q, "://"))
         status(active, "Нужен HTTP или HTTPS");
     else if (!strchr(q, ' ') && (strchr(q, '.') || g_str_has_prefix(q, "localhost")))
     {
         char *u = g_strconcat("https://", q, NULL);
-        go(active, u, active->full);
+        go(active, u);
         g_free(u);
     }
     else
     {
         char *s = g_uri_escape_string(q, NULL, FALSE),
              *u = g_strconcat("https://lite.duckduckgo.com/lite/?q=", s, NULL);
-        go(active, u, TRUE);
+        go(active, u);
         g_free(s);
         g_free(u);
     }
@@ -977,7 +1037,7 @@ static void add_tab(void)
     gtk_box_pack_end(GTK_BOX(page), t->box, TRUE, TRUE, 0);
     g_object_set_data(G_OBJECT(page), "tab", t);
     gtk_widget_show_all(page);
-    go(t, "", FALSE);
+    go(t, "");
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
     GtkWidget *cap = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
     gtk_widget_set_name(cap, "cap");
@@ -999,18 +1059,8 @@ static void action(GtkWidget *w, gpointer data)
 {
     int k = GPOINTER_TO_INT(data);
     Tab *t = active;
-#ifdef WITH_WEBKIT
-    WebKitWebView *v = t->full && *t->url && WEBKIT_IS_WEB_VIEW(t->view) ? WEBKIT_WEB_VIEW(t->view) : NULL;
-#endif
     if (k == 1 || k == 2)
     {
-#ifdef WITH_WEBKIT
-        if (v && k == 1 && webkit_web_view_can_go_back(v))
-            webkit_web_view_go_back(v);
-        else if (v && k == 2 && webkit_web_view_can_go_forward(v))
-            webkit_web_view_go_forward(v);
-        else
-#endif
         {
             int p = t->pos + (k == 1 ? -1 : 1);
             if (p >= 0 && p < (int)t->history->len)
@@ -1018,29 +1068,15 @@ static void action(GtkWidget *w, gpointer data)
                 t->pos = p;
                 g_free(t->url);
                 char *item = g_ptr_array_index(t->history, p);
-                t->url = g_strdup(item + 1);
-                t->full = *item == 'W';
+                t->url = g_strdup(item);
                 load(t);
             }
         }
     }
     else if (k == 3)
     {
-#ifdef WITH_WEBKIT
-        if (v)
-            webkit_web_view_reload(v);
-        else
-#endif
             load(t);
     }
-#ifdef WITH_WEBKIT
-    else if (k == 4)
-    {
-        t->full = !t->full;
-        ((char *)g_ptr_array_index(t->history, t->pos))[0] = t->full ? 'W' : 'L';
-        load(t);
-    }
-#endif
     else if (k == 5)
         add_tab();
     else if (k == 6)
@@ -1065,34 +1101,47 @@ static void action(GtkWidget *w, gpointer data)
         g_free(t);
     }
     else if (k == 7)
-        advanced(t);
+    {
+            advanced(t);
+    }
     else if (k == 8)
-        go(t, home ? home : "", FALSE);
+        go(t, home ? home : "");
     else if (k == 9)
         settings();
     else if (k == 10 && GTK_IS_TEXT_VIEW(t->view))
         gtk_text_buffer_copy_clipboard(gtk_text_view_get_buffer(GTK_TEXT_VIEW(t->view)),
                                        gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
-#ifdef WITH_WEBKIT
-    else if (k == 11 && v)
-        webkit_web_inspector_show(webkit_web_view_get_inspector(v));
-#endif
 }
 static gboolean key(GtkWidget *w, GdkEventKey *e, gpointer data)
 {
     int k = 0;
+    if (e->keyval == GDK_KEY_F11)
+    {
+        if (gdk_window_get_state(gtk_widget_get_window(win)) & GDK_WINDOW_STATE_FULLSCREEN)
+            gtk_window_unfullscreen(GTK_WINDOW(win));
+        else
+            gtk_window_fullscreen(GTK_WINDOW(win));
+        return TRUE;
+    }
     if (e->keyval == GDK_KEY_F12)
-        k = (e->state & GDK_CONTROL_MASK) ? 11 : 7;
+        k = 7;
     if (e->keyval == GDK_KEY_F5)
         k = 3;
     if (e->state & GDK_CONTROL_MASK)
         switch (e->keyval)
         {
+        case GDK_KEY_space:
+            if (active && (active->page || active->streaming))
+            {
+                if (active->streaming)
+                    active->queued = G_MAXUINT;
+                else
+                    run_action(active, G_MAXUINT);
+                return TRUE;
+            }
+            break;
         case GDK_KEY_comma:
             k = 9;
-            break;
-        case GDK_KEY_m:
-            k = 4;
             break;
         case GDK_KEY_l:
             gtk_widget_grab_focus(entry);
@@ -1121,6 +1170,7 @@ void browser(const char *url)
     if (session)
         g_setenv("FROST_SESSION", session, TRUE);
     gtk_init(NULL, NULL);
+    setlocale(LC_NUMERIC, "C");
     curl_global_init(CURL_GLOBAL_DEFAULT);
     win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "Frost · fimOS");
@@ -1137,15 +1187,11 @@ void browser(const char *url)
                                               GTK_STYLE_PROVIDER(chrome),
                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(chrome);
-    const char *labels[] = {"", "←", "→", "↻", "Lite", "+", "×", "F12", "⌂", "Настройки"};
-    int order[] = {1, 2, 3, 8, 0, 4, 7, 9};
-    for (int i = 0; i < 8; i++)
+    const char *labels[] = {"", "←", "→", "↻", "", "+", "×", "F12", "⌂", "Настройки"};
+    int order[] = {1, 2, 3, 8, 0, 7, 9};
+    for (int i = 0; i < (int)G_N_ELEMENTS(order); i++)
     {
         int k = order[i];
-#ifndef WITH_WEBKIT
-        if (k == 4)
-            continue;
-#endif
         if (!k)
         {
             entry = gtk_entry_new();
@@ -1159,8 +1205,6 @@ void browser(const char *url)
             gtk_widget_set_name(b, "back");
         if (k == 8)
             gtk_widget_set_tooltip_text(b, "Начальная страница");
-        if (k == 4)
-            mode = b;
         g_signal_connect(b, "clicked", G_CALLBACK(action), GINT_TO_POINTER(k));
         gtk_container_add(GTK_CONTAINER(bar), b);
     }
@@ -1188,9 +1232,9 @@ void browser(const char *url)
     add_tab();
     gtk_widget_show_all(win);
     if (*url)
-        go(active, url, FALSE);
+        go(active, url);
     else if (home && *home)
-        go(active, home, FALSE);
+        go(active, home);
     gtk_main();
     if (session)
     {

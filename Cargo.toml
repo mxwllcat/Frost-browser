@@ -5,18 +5,27 @@ edition="2021"
 [profile.release]
 strip=true
 
-[features]
-webkit = []
 
 [dependencies]
 cssparser = "0.35"
 taffy = { version = "0.9", default-features = false, features = ["std","taffy_tree","flexbox","grid","block_layout"] }
-boa_engine = { version = "0.22", default-features = false }
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
 scraper = { version = "0.24", default-features = false }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 libc = "0.2"
 url = "2"
 curl = "0.4"
 
 [profile.release.package."*"]
 opt-level = 1
+
+# Parsing and running bundles dominate page startup. Keep cheap builds for
+# peripheral dependencies and optimize the JS hot path in release builds.
+[profile.release.package.boa_engine]
+opt-level = 3
+
+[profile.release.package.boa_parser]
+opt-level = 3
+
+[profile.release.package.boa_gc]
+opt-level = 3

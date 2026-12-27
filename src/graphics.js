@@ -58,7 +58,7 @@ class Context2D{
  fillText(text,x,y){this.draw('text',{x,y,style:'font:'+this.font},false,text)}
  strokeText(text,x,y){this.draw('text',{x,y,style:'font:'+this.font},true,text)}
 }
-Element.prototype.getContext=function(type){
+HTMLCanvasElement.prototype.getContext=function(type){
  if(this.tag!=='canvas'||type!=='2d')return null;
  return this.context??=new Context2D(this)
 };
