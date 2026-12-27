@@ -1,5 +1,5 @@
 // One same-origin event stream per document. The network thread never touches Boa.
-use curl::easy::{Easy, List};
+use curl::easy::Easy;
 use serde_json::{json, Value};
 use std::{
     sync::{Arc, Condvar, Mutex},
@@ -156,7 +156,7 @@ impl Stream {
                     ..Default::default()
                 };
                 while !closed() {
-                    let mut headers = List::new();
+                    let mut headers = crate::default_headers();
                     let _ = headers.append("Accept: text/event-stream");
                     let _ = headers.append("Cache-Control: no-cache");
                     if !parser.id.is_empty() {

@@ -1,4 +1,4 @@
-use curl::easy::{Easy, List};
+use curl::easy::Easy;
 use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
@@ -76,7 +76,7 @@ impl Socket {
                         h.timeout(Duration::from_secs(5)).ok()?;
                         h.cookie_file("").ok()?;
                         crate::profile::load(&base, &mut h);
-                        let mut headers = List::new();
+                        let mut headers = crate::default_headers();
                         headers
                             .append(&format!("Origin: {}", base.origin().ascii_serialization()))
                             .ok()?;

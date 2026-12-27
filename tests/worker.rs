@@ -1150,6 +1150,8 @@ fn binary_fetch_keeps_view_bounds_and_content_encoding() {
         }
         let headers = String::from_utf8_lossy(&bytes).to_lowercase();
         assert!(headers.contains("content-encoding: gzip\r\n"));
+        assert_eq!(headers.matches("accept-language:").count(), 1);
+        assert!(headers.contains("accept-language: fr-ca\r\n"));
         assert!(headers.contains("content-length: 4\r\n"));
         assert!(!headers.contains("cookie: injected"));
         socket
@@ -1159,7 +1161,7 @@ fn binary_fetch_keeps_view_bounds_and_content_encoding() {
     let html = r#"<button>send</button><script>
     document.querySelector('button').onclick=async()=>{
       const data=new Uint8Array([99,31,139,0,255,42]);
-      const request=new Request('/upload',{method:'POST',headers:{'Content-Encoding':'gzip',Cookie:'injected'},body:data.subarray(1,5)});
+      const request=new Request('/upload',{method:'POST',headers:{'Content-Encoding':'gzip','Accept-Language':'fr-CA',Cookie:'injected'},body:data.subarray(1,5)});
       const reply=await fetch(request);
       console.log(await reply.clone().text(),await reply.text(),reply.bodyUsed);
     };
@@ -1373,13 +1375,23 @@ fn preview_precedes_ordered_execution_of_overlapping_downloads() {
                     assert!(line.starts_with("GET /two.js "));
                     "document.querySelector('p').textContent=order+' second'"
                 };
+                let mut language = None;
                 loop {
                     line.clear();
                     assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("accept-language") {
+                            assert!(language.replace(value.trim().to_owned()).is_none());
+                        }
+                    }
                     if line.trim().is_empty() {
                         break;
                     }
                 }
+                assert_eq!(
+                    language.as_deref(),
+                    Some("ru-RU, ru;q=0.9, en-US;q=0.8, en;q=0.7")
+                );
                 replies.push((connection, script));
             } else {
                 assert!(std::time::Instant::now() < deadline, "no parallel requests");
@@ -1519,4 +1531,13 @@ fn media_key_reaches_site_before_source_attachment() {
     let response = run_document(json!({"url":"https://demo.invalid/","html":html}));
     assert_eq!(response[2][0], "play");
     assert_eq!(response[2][1], "detached");
+}
+
+#[test]
+fn page_language_matches_the_default_http_preference() {
+    let html = r#"<script>
+ console.log(navigator.language,navigator.languages.join(','),Object.isFrozen(navigator.languages));
+ </script>"#;
+    let record = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    assert_eq!(record[2][0], "ru-RU ru-RU,ru,en-US,en true");
 }

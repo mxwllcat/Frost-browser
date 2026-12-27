@@ -4,6 +4,7 @@
 #include <glib-unix.h>
 #include <glib/gstdio.h>
 #include <sys/socket.h>
+extern const char *frost_language_header(void);
 extern int page_socket(void *);
 #include <gtk/gtk.h>
 #include <string.h>
@@ -348,6 +349,8 @@ static void fetch(GTask *task, gpointer src, gpointer data, GCancellable *c)
         g_task_return_boolean(task, FALSE);
         return;
     }
+    struct curl_slist *headers = curl_slist_append(NULL, frost_language_header());
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(h, CURLOPT_COOKIEFILE, "");
     void *jar = j->anonymous_image ? NULL : profile_read(j->url, h);
     gint64 epoch = g_get_real_time();
@@ -387,6 +390,7 @@ static void fetch(GTask *task, gpointer src, gpointer data, GCancellable *c)
         j->url = copy;
     }
     curl_easy_cleanup(h);
+    curl_slist_free_all(headers);
     if (!j->picture && !j->mark && result == CURLE_OK && !g_cancellable_is_cancelled(c))
         j->page = page_start(j->url, j->data->data, j->data->len, j->dark, j->viewport, j->height, j->motion, timing);
     g_task_return_boolean(task, result == CURLE_OK);

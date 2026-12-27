@@ -18,6 +18,11 @@ globalThis.console=Object.fromEntries(['log','info','warn','error','debug'].map(
  if(logs.length<80)logs.push(args.map(consoleValue).join(' ').slice(0,4096))
 }]));
 globalThis.navigator={userAgent:'Frost'};
+const preferredLanguages=Object.freeze(['ru-RU','ru','en-US','en']);
+Object.defineProperties(navigator,{
+ language:{enumerable:true,get:()=>preferredLanguages[0]},
+ languages:{enumerable:true,get:()=>preferredLanguages}
+});
 const base64Digits='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 globalThis.btoa=function btoa(value){
  const s=String(value),out=[];

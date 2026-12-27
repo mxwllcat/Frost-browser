@@ -280,7 +280,7 @@ fn preflight(
     method: &str,
     fields: &[String],
 ) -> Result<(), String> {
-    let mut list = List::new();
+    let mut list = crate::default_headers();
     for line in [
         format!("Origin: {origin}"),
         format!("Access-Control-Request-Method: {method}"),
@@ -375,7 +375,16 @@ fn transfer(
         h.timeout(Duration::from_secs(if limit.is_some() { 4 } else { 14 }))
             .map_err(|e| e.to_string())?;
         h.accept_encoding("").map_err(|e| e.to_string())?;
-        let mut headers = List::new();
+        // A page may override Accept-Language. Avoid two conflicting
+        // values when the caller provides its own language preferences.
+        let mut headers = if fields
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("accept-language"))
+        {
+            List::new()
+        } else {
+            crate::default_headers()
+        };
         let mut has_type = false;
         let origin = n.base.origin().ascii_serialization();
         let mut non_simple = Vec::new();
@@ -440,10 +449,7 @@ fn transfer(
         if method == "POST" {
             h.post_fields_copy(data).map_err(|e| e.to_string())?;
         }
-        if method == "POST" || !fields.is_empty() || matches!(mode, Mode::Anonymous | Mode::Include)
-        {
-            h.http_headers(headers).map_err(|e| e.to_string())?;
-        }
+        h.http_headers(headers).map_err(|e| e.to_string())?;
         let mut bytes = Vec::new();
         let mut failure = None;
         unsafe extern "C" {

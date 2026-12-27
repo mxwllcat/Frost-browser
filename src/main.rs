@@ -5,6 +5,24 @@ mod profile;
 mod script_policy;
 mod stream;
 mod ws;
+// Keep top-level navigations, parser resources and fetch on the same
+// language preferences. Navigator exposes the same order to page scripts.
+const ACCEPT_LANGUAGE: &std::ffi::CStr = c"Accept-Language: ru-RU, ru;q=0.9, en-US;q=0.8, en;q=0.7";
+
+#[no_mangle]
+pub extern "C" fn frost_language_header() -> *const std::ffi::c_char {
+    ACCEPT_LANGUAGE.as_ptr()
+}
+fn default_headers() -> curl::easy::List {
+    let mut list = curl::easy::List::new();
+    list.append(
+        ACCEPT_LANGUAGE
+            .to_str()
+            .expect("ASCII language preferences"),
+    )
+    .expect("HTTP header allocation");
+    list
+}
 #[no_mangle]
 pub extern "C" fn chrome_css() -> *const std::ffi::c_char {
     concat!(include_str!("../chrome.css"), "\0").as_ptr().cast()
