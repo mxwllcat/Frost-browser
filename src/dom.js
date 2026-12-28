@@ -17,7 +17,7 @@ function consoleValue(value){
 globalThis.console=Object.fromEntries(['log','info','warn','error','debug'].map(k=>[k,(...args)=>{
  if(logs.length<80)logs.push(args.map(consoleValue).join(' ').slice(0,4096))
 }]));
-globalThis.navigator={userAgent:'Frost'};
+globalThis.navigator={userAgent:'Frost/0.1'};
 const preferredLanguages=Object.freeze(['ru-RU','ru','en-US','en']);
 Object.defineProperties(navigator,{
  language:{enumerable:true,get:()=>preferredLanguages[0]},
@@ -124,7 +124,26 @@ for(const part of ['href','protocol','username','password','host','hostname','po
   get(){return urlParts.get(this)[part]},
   set(v){updateURL(this,part==='href'?__url(String(v)):__url(this.href,part,String(v)))}
  });
-globalThis.Blob=class {};
+const blobBytes=new WeakMap();
+globalThis.Blob=class Blob{
+ constructor(parts=[],options={}){
+  const chunks=Array.from(parts,part=>{
+   if(blobBytes.has(part))return blobBytes.get(part);
+   if(ArrayBuffer.isView(part))return new Uint8Array(part.buffer,part.byteOffset,part.byteLength);
+   if(part instanceof ArrayBuffer)return new Uint8Array(part);
+   return new TextEncoder().encode(String(part))
+  });
+  const bytes=new Uint8Array(chunks.reduce((size,chunk)=>size+chunk.length,0));
+  let offset=0;
+  for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}
+  blobBytes.set(this,bytes);
+  const type=String(options?.type??'');
+  Object.defineProperty(this,'type',{value:/^[ -~]*$/.test(type)?type.toLowerCase():''})
+ }
+ get size(){return blobBytes.get(this).length}
+ async arrayBuffer(){return blobBytes.get(this).slice().buffer}
+ async text(){return new TextDecoder().decode(blobBytes.get(this))}
+};
 let nextTimer=0,timerOverflow=false;
 function schedule(fn,ms,args,repeat){
  if(typeof fn!=='function')return 0;
@@ -254,24 +273,101 @@ globalThis.Response=class Response{
  async json(){return JSON.parse(await this.text())}
 };
 function requestBody(body){
+ if(blobBytes.has(body))return blobBytes.get(body).buffer;
  if(ArrayBuffer.isView(body))return body.byteOffset===0&&body.byteLength===body.buffer.byteLength
   ?body.buffer:body.buffer.slice(body.byteOffset,body.byteOffset+body.byteLength);
  return body instanceof ArrayBuffer?body:String(body??'')
 }
-globalThis.Request=class Request{
- constructor(input,init={}){
-  const source=input instanceof Request?input:null;
-  this.url=new URL(source?.url??input,document.baseURI).href;
-  this.method=String(init.method??source?.method??'GET').toUpperCase();
-  this.signal=init.signal??source?.signal??new AbortController().signal;
-  this.mode=init.mode??source?.mode??'cors';
-  this.credentials=init.credentials??source?.credentials??'same-origin';
-  this.headers=new Headers(init.headers??source?.headers);
-  this.body=init.body??source?.body??null;
-  if(['GET','HEAD'].includes(this.method)&&this.body!=null)throw TypeError('Unexpected request body')
+// The native transport accepts at most 64 KiB. Read byte streams before
+// entering curl and never submit a partial body on failure or cancellation.
+async function readUpload(stream,signal){
+ const reader=stream.getReader();
+ const cancel=()=>reader.cancel(signal.reason).catch(()=>{});
+ signal.addEventListener('abort',cancel,{once:true});
+ try{
+  const bytes=new Uint8Array(65536);
+  let size=0;
+  for(;;){
+   const {done,value}=await reader.read();
+   signal.throwIfAborted();
+   if(done)return bytes.slice(0,size).buffer;
+   if(!(value instanceof Uint8Array)||value.length>bytes.length-size){
+    cancel();
+    throw TypeError('Expected a byte stream of at most 65536 bytes')
+   }
+   bytes.set(value,size);
+   size+=value.length
+  }
+ }finally{
+  signal.removeEventListener('abort',cancel);
+  reader.releaseLock()
  }
- clone(){return new Request(this)}
+}
+// Fetch and cloning read the request's internal state, even when a
+// script shadows a Web IDL getter on the wrapper with an own property.
+const requestState=new WeakMap();
+const NativeRequest=globalThis.Request=class Request{
+ constructor(input,init={}){
+  const source=requestState.get(input);
+  if(init.body==null&&source?.bodyUsed)throw TypeError('Request body already consumed');
+  const state={};
+  state.url=new URL(source?.url??input,document.baseURI).href;
+  state.method=String(init.method??source?.method??'GET').toUpperCase();
+  state.signal=init.signal??source?.signal??new AbortController().signal;
+  state.mode=init.mode??source?.mode??'cors';
+  state.credentials=init.credentials??source?.credentials??'same-origin';
+  state.headers=new Headers(init.headers??source?.headers);
+  state.body=init.body??source?.body??null;
+  state.duplex='half';
+  state.bodyUsed=false;
+  if(blobBytes.has(state.body)&&state.body.type&&!state.headers.has('content-type'))
+   state.headers.set('content-type',state.body.type);
+  if(['GET','HEAD'].includes(state.method)&&state.body!=null)throw TypeError('Unexpected request body');
+  if(state.body instanceof ReadableStream){
+   if(state.body.locked||init.keepalive||!['same-origin','cors'].includes(state.mode))
+    throw TypeError('Invalid stream request');
+   if(init.body!=null&&init.duplex!=='half')throw TypeError('Stream uploads require duplex half')
+  }
+  requestState.set(this,state);
+ }
+ clone(){return new NativeRequest(this)}
 };
+for(const name of ['url','method','headers','mode','credentials','body','signal','duplex','bodyUsed'])
+ Object.defineProperty(NativeRequest.prototype,name,{enumerable:true,configurable:true,get(){
+  const state=requestState.get(this);
+  if(!state)throw TypeError('Expected Request');
+  return state[name]
+ }});
+function dataResponse(href){
+ const url=href.split('#',1)[0],comma=url.indexOf(',');
+ if(comma<0||url.length>2097152)throw TypeError('Invalid or oversized data URL');
+ const descriptor=url.slice(5,comma).trim();
+ const encoded=/; *base64$/i.test(descriptor);
+ let mime=descriptor.replace(/; *base64$/i,'').trim();
+ if(mime.startsWith(';'))mime='text/plain'+mime;
+ if(!mime.includes('/'))mime='text/plain;charset=US-ASCII';
+ const raw=url.slice(comma+1),bytes=new TextEncoder().encode(raw);
+ let n=0;
+ for(let i=0;i<bytes.length;i++){
+  if(bytes[i]===37&&/^[a-f0-9]{2}$/i.test(raw.slice(i+1,i+3))){
+   bytes[n++]=parseInt(raw.slice(i+1,i+3),16);i+=2
+  }else bytes[n++]=bytes[i]
+ }
+ // A Response may hand the entire backing buffer to arrayBuffer().
+ // Bytes left over from percent-decoding are not part of the body.
+ let body=n===bytes.length?bytes:bytes.slice(0,n);
+ if(encoded){
+  try{
+   const decoded=atob(new TextDecoder().decode(body));
+   body=new Uint8Array(decoded.length);
+   for(let i=0;i<decoded.length;i++)body[i]=decoded.charCodeAt(i)
+  }catch{throw TypeError('Invalid data URL encoding')}
+ }
+ if(body.length>1048576)throw TypeError('Data URL exceeds response limit');
+ const reply=new Response(body,{headers:{'Content-Type':mime},[networkBody]:true});
+ reply.url=href;
+ return reply
+}
 // Retain only small GET descriptors. Drain in FIFO order on background
 // ticks, reserving most of each tick for new work and event handlers.
 const waitingFetch=[];
@@ -288,13 +384,18 @@ function drainFetch(){
  }
 }
 globalThis.fetch=async (input,opt={})=>{
- const req=new Request(input,opt);
+ const req=requestState.get(new NativeRequest(input,opt));
  req.signal.throwIfAborted();
+ if(req.body!=null&&opt.body==null&&requestState.has(input))
+  requestState.get(input).bodyUsed=true;
+ if(req.url.startsWith('data:'))return dataResponse(req.url);
  const cors=req.mode==='cors'?(req.credentials==='include'?'include':'cors'):'';
  const fields=[...req.headers];
  if(typeof req.body==='string'&&!fields.some(([name])=>String(name).toLowerCase()==='content-type'))
   fields.push(['Content-Type','text/plain;charset=UTF-8']);
- const args=[req.url,req.method,requestBody(req.body),cors,JSON.stringify(fields.map(([k,v])=>[String(k),String(v)]))];
+ const payload=req.body instanceof ReadableStream?await readUpload(req.body,req.signal):requestBody(req.body);
+ req.signal.throwIfAborted();
+ const args=[req.url,req.method,payload,cors,JSON.stringify(fields.map(([k,v])=>[String(k),String(v)]))];
  let raw=__request(...args,true);
  if(raw===null){
   if(waitingFetch.length>=96||req.url.length>8192||args[4].length>4096)throw TypeError('Fetch queue full');
@@ -476,6 +577,8 @@ globalThis.XMLHttpRequest=class XMLHttpRequest extends Events{
  send(body=null){
   if(this.readyState!==1||this.#pending)throw new DOMException('Request is not open','InvalidStateError');
   if(!['','text','json','arraybuffer'].includes(this.responseType))throw new DOMException('Unsupported response type','NotSupportedError');
+  if(this.#method==='POST'&&blobBytes.has(body)&&body.type&&!this.#headers.has('content-type'))
+   this.setRequestHeader('Content-Type',body.type);
   const data=this.#method==='GET'?'':requestBody(body);
   const id=this.#generation;
   this.#pending=true;
@@ -1014,6 +1117,25 @@ function customTree(root,connected){
  }
 }
 globalThis.HTMLElement=class extends Element{
+ get innerText(){
+  if(!this.isConnected||this.hidden)return this.textContent;
+  const parts=[];
+  const visit=node=>{
+   if(node.nodeType===3){parts.push(node.data);return}
+   if(node.nodeType!==1||node.hidden||['script','style','template'].includes(node.tag))return;
+   if(node.tag==='br'){parts.push('\n');return}
+   for(const child of node._children)visit(child)
+  };
+  visit(this);return parts.join('')
+ }
+ set innerText(value){
+  const fragment=document.createDocumentFragment();
+  for(const [index,line] of String(value).split(/\r\n?|\n/).entries()){
+   if(index)fragment.appendChild(document.createElement('br'));
+   if(line)fragment.appendChild(document.createTextNode(line))
+  }
+  this.replaceChildren(fragment)
+ }
  constructor(tag,attrs,text){
   const frame=upgradeStack.at(-1);
   if(frame&&frame.ctor===new.target&&!frame.used){frame.used=true;return frame.node}
@@ -1617,6 +1739,18 @@ globalThis.getComputedStyle=function getComputedStyle(element){
   if(i===declarations.length-1)Object.assign(values,inherited,local)
  }
  values['font-size']=font+'px';
+ // Expose the four longhands even when the stylesheet only supplied
+ // a shorthand. The initial margin and padding of each side is zero.
+ for(const name of ['margin','padding']){
+  const sides=['top','right','bottom','left'];
+  const lengths=(values[name]||'0px').trim().split(/\s+/);
+  const [top,right=top,bottom=top,left=right]=lengths;
+  for(const [index,length] of [top,right,bottom,left].entries()){
+   const key=name+'-'+sides[index];
+   const value=values[key]??length;
+   values[key]=value==='0'||value==='initial'||value==='unset'?'0px':value
+  }
+ }
  const result={getPropertyValue(name){return values[String(name).toLowerCase()]??''}};
  for(const [key,value] of Object.entries(values)){
   result[key]=value;
@@ -1864,6 +1998,12 @@ globalThis.MessageChannel=class{
 // A small default stream controller for streamed document bootstrap data.
 globalThis.ReadableStream=class {
  #queue=[]; #pending=[]; #closed=false; #failure; #reader=null;
+ #pull; #pulling=false; #cancel;
+ #demand(){
+  if(!this.#pull||this.#pulling||this.#closed||!this.#pending.length)return;
+  this.#pulling=true;
+  this.#pull().then(()=>{this.#pulling=false;this.#demand()})
+ }
  constructor(source={}){
   const sink={
    enqueue:value=>{
@@ -1874,7 +2014,13 @@ globalThis.ReadableStream=class {
    close:()=>{this.#closed=true;for(const w of this.#pending.splice(0))w.resolve({done:true})},
    error:e=>{this.#failure=e;this.#closed=true;this.#queue=[];for(const w of this.#pending.splice(0))w.reject(e)}
   };
-  Promise.resolve(source.start?.(sink)).catch(sink.error)
+  Object.defineProperty(sink,"desiredSize",{get:()=>this.#closed?0:1-this.#queue.length});
+  const started=Promise.resolve(source.start?.(sink)).catch(sink.error);
+  if(source.pull)this.#pull=async()=>{
+   await started;
+   if(!this.#closed)try{await source.pull(sink)}catch(e){sink.error(e)}
+  };
+  if(source.cancel)this.#cancel=reason=>source.cancel(reason)
  }
  get locked(){return !!this.#reader}
  getReader(){
@@ -1886,9 +2032,19 @@ globalThis.ReadableStream=class {
     if(this.#failure!==undefined)return Promise.reject(this.#failure);
     if(this.#queue.length)return Promise.resolve({value:this.#queue.shift(),done:false});
     if(this.#closed)return Promise.resolve({done:true});
-    return new Promise((resolve,reject)=>this.#pending.push({resolve,reject}))
+    return new Promise((resolve,reject)=>{
+     this.#pending.push({resolve,reject});
+     this.#demand()
+    })
    },
-   cancel:async()=>{if(this.#reader!==reader)throw TypeError('Reader released');streamRead.get(this)?.();this.#queue=[];this.#closed=true;for(const w of this.#pending.splice(0))w.resolve({done:true})},
+   cancel:async reason=>{
+    if(this.#reader!==reader)throw TypeError('Reader released');
+    streamRead.get(this)?.();this.#queue=[];
+    if(this.#closed)return;
+    this.#closed=true;
+    for(const w of this.#pending.splice(0))w.resolve({done:true});
+    await this.#cancel?.(reason)
+   },
    releaseLock:()=>{if(this.#pending.length)throw new TypeError('Pending read');if(this.#reader===reader)this.#reader=null}
   };
   return this.#reader=reader

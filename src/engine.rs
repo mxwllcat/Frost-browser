@@ -21,6 +21,8 @@ struct Net {
     media: (bool, u32, bool),
     height: i32,
     post: u8,
+    anonymous_posts: u8,
+    media_action: Option<std::time::Instant>,
     logs: Vec<String>,
     capture: Option<usize>,
 }
@@ -168,6 +170,17 @@ impl Pipeline {
     }
 }
 impl Net {
+    // Background requests get a small per-document allowance. Keep them on
+    // fresh public-only handles, separate from gesture-bound profile requests.
+    fn allow_anonymous_post(&self, url: &Url, method: &str, resource: Resource) -> bool {
+        method == "POST"
+            && resource == Resource::Fetch
+            && self.post == 0
+            && self.anonymous_posts > 0
+            && self.base.origin() == url.origin()
+            && Mode::Anonymous.permits_request(&self.base, url)
+    }
+
     fn new(base: Url, static_only: bool, capture: Option<usize>) -> Self {
         Self {
             base,
@@ -179,6 +192,8 @@ impl Net {
             media: (false, 1060, true),
             height: 600,
             post: 0,
+            anonymous_posts: 2,
+            media_action: None,
             logs: vec![],
             capture,
         }
@@ -263,6 +278,30 @@ fn simple_field(name: &str, value: &str) -> bool {
     }
 }
 #[test]
+fn startup_post_is_limited_to_public_https_fetches_on_the_document_origin() {
+    let base = Url::parse("https://example.org/").unwrap();
+    let mut net = Net::new(base.clone(), false, None);
+    assert!(net.allow_anonymous_post(&base, "POST", Resource::Fetch));
+    assert!(!net.allow_anonymous_post(&base, "GET", Resource::Fetch));
+    assert!(!net.allow_anonymous_post(&base, "POST", Resource::Script));
+    let other = Url::parse("https://other.example.org/").unwrap();
+    assert!(!net.allow_anonymous_post(&other, "POST", Resource::Fetch));
+    for origin in [
+        "http://example.org/",
+        "https://127.0.0.1/",
+        "https://app.local/",
+    ] {
+        let local = Net::new(Url::parse(origin).unwrap(), false, None);
+        assert!(!local.allow_anonymous_post(&local.base, "POST", Resource::Fetch));
+    }
+    net.post = 1;
+    assert!(!net.allow_anonymous_post(&base, "POST", Resource::Fetch));
+    net.post = 0;
+    net.anonymous_posts = 0;
+    assert!(!net.allow_anonymous_post(&base, "POST", Resource::Fetch));
+}
+
+#[test]
 fn cors_simple_headers_are_narrow() {
     assert!(simple_field("range", "bytes=0-65535"));
     assert!(simple_field("range", "bytes=10-"));
@@ -316,14 +355,21 @@ fn transfer(
     mode: Mode,
     fields: &[(String, String)],
 ) -> TransferResult {
-    let limit = (resource == Resource::Fetch).then_some(if crate::mse::active() {
-        8 * RESOURCE_LIMIT
-    } else {
-        RESOURCE_LIMIT
-    });
     NET.with_borrow_mut(|n| {
         let n = n.as_mut().ok_or("Нет документа")?;
         let url = n.base.join(path).map_err(|_| "Некорректный URL")?;
+        // A player can fetch the first segment before it attaches its
+        // MediaSource. A media gesture covers that first batch as well.
+        let limit = (resource == Resource::Fetch).then(|| {
+            if crate::mse::active()
+                || n.media_action
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+            {
+                8 * RESOURCE_LIMIT
+            } else {
+                RESOURCE_LIMIT
+            }
+        });
         if limit.is_some() && n.left == 0 {
             return Err("Исчерпан лимит сетевых запросов".into());
         }
@@ -355,11 +401,12 @@ fn transfer(
             n.left -= 1;
         }
         // curl_easy_reset preserves cookies. Never reuse the document handle for another origin.
-        let mut isolated = external.then(Easy::new);
+        let anonymous_post = n.allow_anonymous_post(&url, method, resource);
+        let mut isolated = (external || anonymous_post).then(Easy::new);
         let h = isolated.as_mut().unwrap_or(&mut n.http);
         h.reset();
         h.url(url.as_str()).map_err(|e| e.to_string())?;
-        let before = if external {
+        let before = if external || anonymous_post {
             unsafe extern "C" {
                 fn frost_public_script(h: *mut libc::c_void) -> i32;
             }
@@ -372,8 +419,18 @@ fn transfer(
             crate::profile::load(&n.base, h);
             Some(crate::profile::current(h))
         };
-        h.timeout(Duration::from_secs(if limit.is_some() { 4 } else { 14 }))
+        // A fresh third-party connection may spend most of a short
+        // fetch timeout in the TLS handshake. Keep the script deadline.
+        let timeout = if resource != Resource::Fetch {
+            14
+        } else if external {
+            8
+        } else {
+            4
+        };
+        h.timeout(Duration::from_secs(timeout))
             .map_err(|e| e.to_string())?;
+        h.useragent("Frost/0.1").map_err(|e| e.to_string())?;
         h.accept_encoding("").map_err(|e| e.to_string())?;
         // A page may override Accept-Language. Avoid two conflicting
         // values when the caller provides its own language preferences.
@@ -418,8 +475,10 @@ fn transfer(
         match method {
             "GET" => {}
             "HEAD" if !external => h.nobody(true).map_err(|e| e.to_string())?,
-            "POST" if external || n.post > 0 => {
-                if !external {
+            "POST" if external || anonymous_post || n.post > 0 => {
+                if anonymous_post {
+                    n.anonymous_posts -= 1;
+                } else if !external {
                     n.post -= 1;
                 }
                 if !has_type {
@@ -828,6 +887,15 @@ impl ExecutionGuard {
     pub fn arm() -> Self {
         Self(Some(unsafe { libc::alarm(14) }))
     }
+    fn for_callback() -> Self {
+        // A callback can synchronously hydrate and measure a large document.
+        // Bound its work separately from loading classic scripts and the
+        // subsequent promise checkpoint.
+        Self(Some(unsafe { libc::alarm(44) }))
+    }
+    fn for_jobs() -> Self {
+        Self(Some(unsafe { libc::alarm(35) }))
+    }
     pub fn pause() -> Self {
         // alarm(2) is process-wide. Speculative HTTP must never disarm the
         // script watchdog on the page thread.
@@ -853,6 +921,19 @@ fn eval(c: &mut Context, src: &str) -> Result<String, String> {
     eval_named(c, src, "frost-runtime.js")
 }
 fn eval_named(c: &mut Context, src: &str, name: &str) -> Result<String, String> {
+    evaluate_task(c, src, name, ExecutionGuard::arm)
+}
+
+fn eval_callback(c: &mut Context, src: &str) -> Result<String, String> {
+    evaluate_task(c, src, "frost-runtime.js", ExecutionGuard::for_callback)
+}
+
+fn evaluate_task(
+    c: &mut Context,
+    src: &str,
+    name: &str,
+    arm: fn() -> ExecutionGuard,
+) -> Result<String, String> {
     let started = std::time::Instant::now();
     if trace_js() {
         if src.starts_with("runTimer(") {
@@ -868,11 +949,15 @@ fn eval_named(c: &mut Context, src: &str, name: &str) -> Result<String, String> 
     )
     .map_err(|e| e.to_string())?;
     script.codeblock(c).map_err(|e| e.to_string())?;
-    let _guard = ExecutionGuard::arm();
+    let guard = arm();
     let v = script.evaluate(c).map_err(|e| e.to_string())?;
     // The global bindings and active closures own their code blocks. Release
     // the script handle before the promise queue starts allocating more data.
     drop(script);
+    // Checkpoint the pending promises after the synchronous turn.
+    // Both phases have a watchdog, including a self-rescheduling queue.
+    drop(guard);
+    let _jobs = ExecutionGuard::for_jobs();
     c.run_jobs().map_err(|e| e.to_string())?;
     if trace_js() && started.elapsed().as_millis() >= 50 {
         eprintln!("Glacier slow task {name:?} {:?}", started.elapsed());
@@ -1422,6 +1507,9 @@ pub fn worker() {
     // Nested component construction and synchronous custom-element reactions
     // can exceed Boa's default of 512 frames. Keep the operand stack and time bounds.
     c.runtime_limits_mut().set_recursion_limit(1536);
+    // Large generated functions can exhaust Boa's register stack even
+    // with a shallow call chain. Bound VM slots independently of recursion.
+    c.runtime_limits_mut().set_stack_size_limit(128 * 1024);
     // A normal JS object cannot express Annex B's special typeof, equality
     // and truthiness rules for the legacy Document.all collection.
     c.register_global_builtin_callable(
@@ -1517,19 +1605,11 @@ pub fn worker() {
             .unwrap();
             let url = Url::parse(url).unwrap();
             NET.with_borrow_mut(|n| {
-                *n = Some(Net {
-                    base: url.clone(),
-                    http: Easy::new(),
-                    left: 32,
-                    script_bytes: 0,
-                    styles: Default::default(),
-                    static_only: cmd["static"] == true,
-                    media: (dark, viewport, motion),
-                    height,
-                    post: 0,
-                    logs: vec![],
-                    capture: (cmd["network"] == true).then_some(2 * 1024 * 1024),
-                })
+                let capture = (cmd["network"] == true).then_some(2 * 1024 * 1024);
+                let mut net = Net::new(url.clone(), cmd["static"] == true, capture);
+                net.media = (dark, viewport, motion);
+                net.height = height;
+                *n = Some(net);
             });
             gui = cmd["early"] == true;
             let source = cmd["html"].take();
@@ -1546,8 +1626,14 @@ pub fn worker() {
                 let n = n.as_mut().unwrap();
                 // A media button/shortcut carries a user gesture even though it
                 // has no form field id. Background timer ticks still have none.
-                let gesture = cmd["id"].as_u64().is_some_and(|id| id > 0)
-                    || cmd["toggle"].as_u64().is_some_and(|id| id <= 4);
+                let toggle = cmd["toggle"].as_u64().is_some_and(|id| id <= 4);
+                let gesture = cmd["id"].as_u64().is_some_and(|id| id > 0) || toggle;
+                // Promise jobs and timers often fetch the first media segment
+                // before creating the MediaSource. This only changes response
+                // size, never request permissions or credentials.
+                if toggle {
+                    n.media_action = Some(std::time::Instant::now());
+                }
                 n.post = if gesture { 2 } else { 0 };
                 n.left = 12
             });
@@ -1555,7 +1641,7 @@ pub fn worker() {
                 dynamic_script(&mut c, &mut logs);
             }
             if let Some(track) = cmd["toggle"].as_u64().filter(|v| *v <= 4) {
-                if let Err(e) = eval(&mut c, &format!("toggleMedia({track})")) {
+                if let Err(e) = eval_callback(&mut c, &format!("toggleMedia({track})")) {
                     logs.push(e)
                 }
             }
@@ -1574,7 +1660,7 @@ pub fn worker() {
                 Ok(ids) if cmd["id"] == 0 => {
                     let start = std::time::Instant::now();
                     for id in serde_json::from_str::<Vec<u64>>(&ids).unwrap_or_default() {
-                        if let Err(e) = eval(&mut c, &format!("runTimer({id})")) {
+                        if let Err(e) = eval_callback(&mut c, &format!("runTimer({id})")) {
                             logs.push(e);
                         }
                         if start.elapsed().as_millis() >= 16 {

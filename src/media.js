@@ -47,10 +47,17 @@ function toggleMedia(id){
   return
  }
  if(!id){
-  const init={key:' ',code:'Space',keyCode:32,bubbles:true,cancelable:true};
-  const target=document.activeElement||document.body;
+  // A scripted player may own an element before assigning its source.
+  // Route Space through that element's focusable container so delegated
+  // keyboard handlers can attach MediaSource in response to the gesture.
+  const init={key:' ',code:'Space',keyCode:32,which:32,bubbles:true,cancelable:true,composed:true};
+  const videos=document.querySelectorAll('video');
+  const video=videos.length===1?videos[0]:null;
+  const target=video?.closest('[tabindex]')??video??document.activeElement??document.body;
+  if(video)target.focus();
   target.dispatchEvent(new KeyboardEvent('keydown',init));
-  target.dispatchEvent(new KeyboardEvent('keyup',init))
+  // Key release is a separate task, after the keydown microtasks.
+  setTimeout(()=>target.dispatchEvent(new KeyboardEvent('keyup',init)),0)
  }
 }
 function mediaError(name,message){return new DOMException(message,name)}
@@ -164,6 +171,7 @@ globalThis.MediaSource=class MediaSource extends Events{
   const occupied=new Set([...this.sourceBuffers].map(b=>bufferState.get(b).index));
   let index=0;while(occupied.has(index))index++;
   if(__media('add',state.id,index,String(type))!==1)throw mediaError('QuotaExceededError','Source buffer limit');
+  if(globalThis.__traceJS)console.log('media buffer',index,String(type).slice(0,128));
   const b=new SourceBuffer(this,index);
   this.sourceBuffers.add(b);this.activeSourceBuffers.add(b);
   return b

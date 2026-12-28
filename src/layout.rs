@@ -193,6 +193,7 @@ struct BoxNode {
     columns: usize,
     flex_row: bool,
     flex_container: bool,
+    video_height: f32,
     translation: [f32; 4],
     clip_x: bool,
     clip_y: bool,
@@ -807,13 +808,37 @@ impl Scene<'_> {
         let leaf = !b.text.is_empty() || b.kind != 0;
         self.boxes[i] = b;
         if leaf {
+            if tag == "video" && self.boxes[i].hint.starts_with("blob:glacier/") {
+                self.boxes[i].video_height = st.size.height.into_option().unwrap_or(270.);
+            }
             return self.tree.new_leaf_with_context(st, i).ok();
         }
         let mut ids = vec![];
         for child in 0..self.children[i].len() {
             let j = self.children[i][child];
             if let Some(id) = self.build(j, i, depth + 1) {
+                let intrinsic = self.boxes[j].video_height;
+                self.boxes[i].video_height = self.boxes[i].video_height.max(intrinsic);
                 ids.push(id)
+            }
+        }
+        // A positioned stream can be the sole content of a stack of
+        // flexible wrappers. If their percentage sizes have no definite
+        // basis they collapse and clip the video. Preserve its intrinsic
+        // contribution through these wrappers, stopping at sized boxes.
+        let height = self.boxes[i].video_height;
+        if height > 0. {
+            let rule = get("height");
+            if (st.size.height.is_auto() || rule.ends_with('%'))
+                && (st.min_size.height.is_auto()
+                    || get("min-height").ends_with('%')
+                    || matches!(get("min-height"), "0" | "0px"))
+                && get("max-height").is_empty()
+                && !self.boxes[i].scroll
+            {
+                st.min_size.height = length(height);
+            } else {
+                self.boxes[i].video_height = 0.;
             }
         }
         let id = self.tree.new_with_children(st, &ids).ok()?;
@@ -1141,6 +1166,24 @@ fn nested_row_preserves_preferred_basis_and_shrinks() {
     scene.tree.set_style(root, narrow).unwrap();
     scene.tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
     assert_eq!(scene.tree.layout(child).unwrap().size.width, 320.);
+}
+
+#[test]
+fn active_video_reserves_space_in_collapsed_positioned_wrappers() {
+    let mut rows = serde_json::json!([
+        [0,"body",{},""],
+        [1,"div",{"style":"position:relative;overflow:hidden"},""],
+        [2,"div",{"style":"position:absolute;inset:0"},""],
+        [3,"video",{"src":"blob:glacier/1","style":"position:absolute;bottom:0"},""],
+        [1,"footer",{"style":"height:40px"},""]
+    ]);
+    let bounds = rectangles(rows.as_array().unwrap(), 740, 500);
+    assert_eq!(bounds[1][3], 270.);
+    assert_eq!(bounds[3][1], bounds[1][1]);
+    assert!(bounds[4][1] >= bounds[3][1] + bounds[3][3]);
+    rows[1][2]["style"] = serde_json::json!("height:0px;overflow:hidden");
+    let hidden = rectangles(rows.as_array().unwrap(), 740, 500);
+    assert_eq!(hidden[1][3], 0.);
 }
 
 #[test]

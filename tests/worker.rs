@@ -1124,6 +1124,112 @@ fn enter_submits_only_uncancelled_same_origin_get_forms() {
 }
 
 #[test]
+fn computed_spacing_exposes_missing_sides_and_shorthands() {
+    let html = r#"<div style="padding:1px 2px 3px;margin:0 10px 0 12px"></div><script>
+    const div=document.querySelector('div'),css=getComputedStyle(div);
+    console.log(css.marginLeft,css.paddingLeft,css.paddingBottom);
+    console.log(getComputedStyle(document.body).paddingRight);
+    </script>"#;
+    let page = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    assert_eq!(page[2][0], "12px 2px 3px");
+    assert_eq!(page[2][1], "0px");
+}
+
+#[test]
+fn inner_text_preserves_line_breaks_and_skips_hidden_children() {
+    let html = r#"<div>A<span hidden>hidden</span><br>B</div><script>
+    const div=document.querySelector('div');
+    console.log(div.innerText==='A\nB');
+    div.innerText='C\r\nD';
+    console.log(div.children[0].localName,div.textContent,div.innerText==='C\nD');
+    </script>"#;
+    let page = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    assert_eq!(page[2][0], "true");
+    assert_eq!(page[2][1], "br CD true");
+}
+
+#[test]
+fn local_fetch_decodes_percent_bytes_without_touching_the_network() {
+    let html = r#"<script>
+    globalThis.__request=()=>{throw Error('Network request')};
+    (async()=>{
+      const reply=await fetch('data:application/octet-stream,%00%FF%2B+%20#fragment');
+      console.log(reply.headers.get('content-type'),[...new Uint8Array(await reply.arrayBuffer())].join(','));
+      const r=new Request('/upload',{method:'POST',body:'data'});
+      await fetch(r).catch(()=>{});
+      console.log(r.bodyUsed);
+      try{await fetch(r)}catch(e){console.log(e.name)}
+    })()
+    </script>"#;
+    let page = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    assert_eq!(page[2][0], "application/octet-stream 0,255,43,43,32");
+    assert_eq!(page[2][1], "true");
+    assert_eq!(page[2][2], "TypeError");
+}
+
+#[test]
+fn shadowed_request_getters_cannot_change_fetch_or_clone() {
+    let html = r#"<script>
+    const r=new Request('data:application/json;base64,eyJ4IjoxfQ==');
+    for(const k of ['url','method','mode','body','bodyUsed','headers']){
+      Object.defineProperty(r,k,{get(){throw Error('shadow '+k)}})
+    }
+    const copy=r.clone();
+    console.log(copy.method,copy.body===null,copy.bodyUsed);
+    fetch(r).then(async response=>console.log(response.status,(await response.json()).x)).catch(console.error);
+    </script>"#;
+    let page = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    assert_eq!(page[2][0], "GET true false");
+    assert_eq!(page[2][1], "200 1");
+}
+
+#[test]
+fn fetch_reads_stream_and_rejects_bad_uploads_before_sending() {
+    let html = r#"<script>
+    let sent=0;
+    globalThis.__request=(url,method,bytes)=>{
+      console.log(method,[...new Uint8Array(bytes)].join(','));
+      sent++;
+      return [204,new Uint8Array(),'[]']
+    };
+    (async()=>{
+      let i=0;
+      const body=new ReadableStream({pull(c){
+        if(i===2)c.close();else c.enqueue(Uint8Array.of(i++,255))
+      }});
+      await fetch('/upload',{method:'POST',body,duplex:'half'});
+      for(const value of ['invalid',new Uint8Array(65537)]){
+        const body=new ReadableStream({start(c){c.enqueue(value);c.close()}});
+        try{await fetch('/upload',{method:'POST',body,duplex:'half'})}catch(e){console.log(e.name)}
+      }
+      console.log(sent,body.locked)
+    })();
+    </script>"#;
+    let page = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    assert_eq!(
+        &page[2].as_array().unwrap()[..4],
+        &["POST 0,255,1,255", "TypeError", "TypeError", "1 false"]
+    );
+}
+
+#[test]
+fn blob_request_preserves_bytes_and_mime_type() {
+    let html = r#"<script>
+    const data=new Uint8Array([0,255,42,19]);
+    const body=new Blob(['é',data.subarray(1,3),new Blob(['!'])],{type:'Application/Octet-Stream'});
+    data.fill(0);
+    const req=new Request('/upload',{method:'POST',body});
+    console.log(body.size,req.headers.get('content-type'));
+    console.log(new Request(req,{headers:{'Content-Type':'text/plain'}}).headers.get('content-type'));
+    body.arrayBuffer().then(buffer=>console.log([...new Uint8Array(buffer)].join(',')));
+    </script>"#;
+    let page = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    assert_eq!(page[2][0], "5 application/octet-stream");
+    assert_eq!(page[2][1], "text/plain");
+    assert_eq!(page[2][2], "195,169,255,42,33");
+}
+
+#[test]
 fn binary_fetch_keeps_view_bounds_and_content_encoding() {
     use std::{io::Read, net::TcpListener, time::Duration};
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1518,6 +1624,35 @@ fn media_frame_log_does_not_force_a_new_document() {
     assert_eq!(second[2], json!(["timer fired"]));
     drop(input);
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn large_argument_list_survives_nested_calls() {
+    let html = r#"<script>
+        function count() { return arguments.length }
+        console.log(count(...Array(12000)))
+    </script>"#;
+    let response = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    assert_eq!(response[2][0], "12000");
+}
+
+#[test]
+fn media_key_targets_the_focused_container_of_a_single_unloaded_video() {
+    let html = r#"<div tabindex="0"><video></video></div>
+    <script>
+    const host=document.querySelector('div');
+    host.addEventListener('keydown',e=>console.log(e.target===host,e.which,e.code,e.bubbles));
+    host.addEventListener('keyup',e=>console.log(e.keyCode,document.activeElement===host));
+    const pending=[];
+    globalThis.setTimeout=callback=>pending.push(callback);
+    toggleMedia(0);
+    console.log('after keydown');
+    for(const release of pending)release();
+    </script>"#;
+    let page = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    assert_eq!(page[2][0], "true 32 Space true");
+    assert_eq!(page[2][1], "after keydown");
+    assert_eq!(page[2][2], "32 true");
 }
 
 #[test]
