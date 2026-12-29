@@ -690,6 +690,15 @@ fn transfer(
         }
         let status = h.response_code().map_err(|e| e.to_string())?;
         if trace_js() && resource == Resource::Fetch && method == "POST" {
+            if !bytes.is_empty() && bytes.len() <= 256 && std::env::var_os("FROST_LOCAL_DIAG").is_some() {
+                eprintln!("short reply metadata {} B {:02x?}",bytes.len(),&bytes[..bytes.len().min(12)]);
+                let labels=bytes.split(|x| !x.is_ascii_alphabetic() && *x!=b'_' && *x!=b' ')
+                  .filter(|v| v.len()>=4 && v.len()<=58)
+                  .filter_map(|v|std::str::from_utf8(v).ok())
+                  .filter(|s|s.contains(' ') || s.contains('_') && s.to_ascii_uppercase()==*s)
+                  .collect::<Vec<_>>();
+                eprintln!("short reply labels {labels:?}");
+            }
             let mime = h.content_type().ok().flatten().unwrap_or_default();
             let elapsed = unsafe { g_get_monotonic_time() } - start;
             eprintln!(
