@@ -71,7 +71,13 @@ function toggleMedia(id){
  }
 }
 function mediaError(name,message){return new DOMException(message,name)}
-function mediaEvent(target,name){target.dispatchEvent(new Event(name))}
+function mediaEvent(target,name){
+ if(globalThis.__traceJS&&target instanceof MediaElement&&!['timeupdate','volumechange'].includes(name)){
+  const r=target.buffered;
+  console.log('media event',name,target.currentTime,target.duration,target.readyState,r.length?r.end(r.length-1):0)
+ }
+ target.dispatchEvent(new Event(name))
+}
 function timeRanges(values){
  const read=(i,k)=>{
   if(!Number.isInteger(i)||i<0||i>=values.length)throw mediaError('IndexSizeError','Invalid time range');
@@ -257,7 +263,7 @@ function detachMedia(el){
   src.sourceBuffers.remove(b);src.activeSourceBuffers.remove(b)
  }
  state.id=0;state.state='closed';
- element.waiting=element.seeking=false;element.lastEvent=0;
+ element.waiting=element.seeking=false;element.lastEvent=0;element.size=0;
  element.url=null;element.attached=false;element.paused=true;element.ready=0;element.time=0;element.source=null;
  if(element.reject)element.reject(mediaError('AbortError','Source detached'));
  element.promise=null;element.reject=null;element.resolve=null;
@@ -295,7 +301,18 @@ function attachMedia(el){
    mediaEvent(el,s.ended?'ended':'error');
    return
   }
+  const size=__media('dimensions',id);
+  if(size>0&&size!==s.size){
+   s.size=size;mediaEvent(el,'resize')
+  }
   const ranges=el.buffered;
+  if(globalThis.__traceJS&&Date.now()-(s.lastTrace??0)>=5000){
+   s.lastTrace=Date.now();
+   console.log('media clock',time,s.ready,s.paused,s.waiting??false,Array.from(src.activeSourceBuffers,b=>{
+    const r=b.buffered;
+    return r.length?[r.start(0),r.end(r.length-1)]:[]
+   }).map(pair=>pair.join('-')).join(' / '))
+  }
   let ahead=0;
   for(let i=0;i<ranges.length;i++){
    if(ranges.start(i)<=time+.05&&time<=ranges.end(i)){
@@ -344,6 +361,10 @@ function attachMedia(el){
  };
  s.timer=setTimeout(poll,25)
 }
+Object.defineProperties(HTMLVideoElement.prototype,{
+ videoWidth:{get(){return (mediaStateFor(this).size??0)>>>16}},
+ videoHeight:{get(){return (mediaStateFor(this).size??0)&65535}}
+});
 Object.defineProperties(MediaElement.prototype,{
  src:{configurable:true,get(){return this.attrs.src?__absoluteURL(this.attrs.src):''},set(v){this.setAttribute('src',v)}},
  currentSrc:{get(){return this.src}},
@@ -352,6 +373,11 @@ Object.defineProperties(MediaElement.prototype,{
  ended:{get(){return mediaStateFor(this).ended}},
  readyState:{get(){return mediaStateFor(this).ready}},
  duration:{get(){return mediaStateFor(this).source?.duration??NaN}},
+ seekable:{get(){
+  const duration=this.duration;
+  if(Number.isFinite(duration)&&duration>0)return timeRanges([[0,duration]]);
+  return duration===Infinity?this.buffered:timeRanges([])
+ }},
  currentTime:{get(){return mediaStateFor(this).time},set(value){
   const t=Number(value),id=mediaIDs.get(this);
   if(!Number.isFinite(t))throw TypeError('Invalid time');

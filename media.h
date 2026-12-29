@@ -255,7 +255,7 @@ void video_rgb(Video *v, int w, int h, const guint8 *rgb)
     g_object_unref(display);
     g_object_unref(pix);
     if (g_getenv("FROST_TRACE_JS") && v->presented % 30 == 0)
-        g_printerr("Glacier video %u · frame %u · +%.1f ms\n", v->source, v->presented + 1,
+        g_printerr("Glacier video %u · frame %u · %dx%d · +%.1f ms\n", v->source, v->presented + 1, w, h,
                    (g_get_monotonic_time() - t->started) / 1000.);
     if (++v->presented == 1)
     {

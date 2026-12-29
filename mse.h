@@ -209,6 +209,29 @@ double glacier_media(const char *op, unsigned id, int track, const char *mime, c
         track_close(p);
         return 1;
     }
+    if (!strcmp(op, "dimensions"))
+    {
+        // Report negotiated video caps, never the size of the CSS container.
+        for (int i = 0; i < MSE_TRACKS; i++)
+        {
+            GstElement *sink = player->tracks[i].sink;
+            if (!sink)
+                continue;
+            GstPad *pad = gst_element_get_static_pad(sink, "sink");
+            GstCaps *caps = gst_pad_get_current_caps(pad);
+            gst_object_unref(pad);
+            if (!caps)
+                continue;
+            int width = 0, height = 0;
+            const GstStructure *format = gst_caps_get_structure(caps, 0);
+            gst_structure_get_int(format, "width", &width);
+            gst_structure_get_int(format, "height", &height);
+            gst_caps_unref(caps);
+            if (width > 0 && height > 0 && width <= 1920 && height <= 1080)
+                return width * 65536 + height;
+        }
+        return 0;
+    }
     if (!strcmp(op, "play") || !strcmp(op, "pause") || !strcmp(op, "time") || !strcmp(op, "mute") ||
         !strcmp(op, "volume") || !strcmp(op, "duration") || !strcmp(op, "seek") || !strcmp(op, "end"))
     {
@@ -222,6 +245,9 @@ double glacier_media(const char *op, unsigned id, int track, const char *mime, c
             player->volume = x;
         if (!strcmp(op, "duration") && clock_arg(x))
             player->duration = x;
+        // A muted track can have no sink clock. Use the advancing clock,
+        // capped by the data actually available on every live track.
+        double bound = INFINITY;
         double result = !strcmp(op, "time") ? 0 : 1;
         int ended = 0, tracks = 0;
         for (int i = 0; i < MSE_TRACKS; i++)
@@ -236,11 +262,21 @@ double glacier_media(const char *op, unsigned id, int track, const char *mime, c
             else if (status < 0)
                 return -1;
             else if (!strcmp(op, "time"))
+            {
                 result = MAX(result, status);
+                GArray *ranges = gst_source_buffer_get_buffered(t->buffer, NULL);
+                if (ranges && ranges->len)
+                {
+                    GstMediaSourceRange last = g_array_index(ranges, GstMediaSourceRange, ranges->len - 1);
+                    bound = MIN(bound, (double)last.end / GST_SECOND);
+                }
+                if (ranges)
+                    g_array_unref(ranges);
+            }
             else if (!status)
                 result = 0;
         }
-        return tracks && ended == tracks ? -2 : result;
+        return tracks && ended == tracks ? -2 : MIN(result, bound);
     }
     GstSourceBuffer *b = p->buffer;
     if (!b)

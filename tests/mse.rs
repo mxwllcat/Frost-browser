@@ -84,7 +84,9 @@ fn separate_webm_buffers_decode_and_close() {
           await new Promise((ok,fail)=>{sb.onupdateend=ok;sb.onerror=fail;sb.appendBuffer(value)})
         }
         await Promise.all([append(a,'audio'),append(v,'video')]);
-        ms.endOfStream();await el.play();console.log("playing")
+        ms.endOfStream();await el.play();
+        if(el.videoWidth!==160||el.videoHeight!==90)throw Error('wrong video dimensions');
+        console.log("playing")
       }catch(e){console.error(String(e))}
     };
     el.setAttribute('src',URL.createObjectURL(ms));
