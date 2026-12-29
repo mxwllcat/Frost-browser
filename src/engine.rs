@@ -312,6 +312,17 @@ fn cors_simple_headers_are_narrow() {
     assert!(simple_field("content-type", "text/plain; charset=UTF-8"));
     assert!(!simple_field("x-debug", "hello"));
 }
+
+// The public peer check runs before the HTTP request. A private proxy
+// can also be the peer, so distinguish this case from a server response.
+fn public_transfer_error(error: curl::Error) -> String {
+    if error.is_aborted_by_callback() {
+        "Frost отклонил адрес соединения до отправки HTTP-запроса. Для внешнего ресурса требуется публичный адрес, в том числе при использовании прокси.".into()
+    } else {
+        error.to_string()
+    }
+}
+
 fn preflight(
     h: &mut Easy,
     origin: &str,
@@ -337,7 +348,7 @@ fn preflight(
         tr.write_function(|chunk| Ok(chunk.len()))
             .map_err(|e| e.to_string())?;
         let _pause = ExecutionGuard::pause();
-        tr.perform().map_err(|e| e.to_string())?;
+        tr.perform().map_err(public_transfer_error)?;
     }
     if !(200..300).contains(&h.response_code().unwrap_or_default())
         || !response.permits_preflight(origin, mode, method, fields)
@@ -613,7 +624,13 @@ fn transfer(
         if let Some(message) = failure {
             return Err(message.into());
         }
-        result.map_err(|e| e.to_string())?;
+        result.map_err(|e| {
+            if external || anonymous_post {
+                public_transfer_error(e)
+            } else {
+                e.to_string()
+            }
+        })?;
         if let Some(before) = before {
             crate::profile::save(&n.base, &before, crate::profile::current(h));
         }
@@ -1495,6 +1512,19 @@ fn write_snapshot(snapshot: &V) -> io::Result<()> {
     serde_json::to_writer(&mut output, snapshot)?;
     io::Write::write_all(&mut output, b"\n")
 }
+
+fn network_available() -> bool {
+    unsafe extern "C" {
+        fn g_network_monitor_get_default() -> *mut libc::c_void;
+        fn g_network_monitor_get_network_available(monitor: *mut libc::c_void) -> libc::c_int;
+    }
+    // A missing connectivity hint is not evidence that the host is offline.
+    unsafe {
+        let monitor = g_network_monitor_get_default();
+        monitor.is_null() || g_network_monitor_get_network_available(monitor) != 0
+    }
+}
+
 pub fn worker() {
     limit(libc::RLIMIT_CORE, 0);
     let rejections = std::rc::Rc::new(Rejections::default());
@@ -1600,7 +1630,7 @@ pub fn worker() {
             motion = cmd["motion"] != false;
             eval(
                 &mut c,
-                &format!("globalThis.__traceJS={};globalThis.innerWidth={viewport};globalThis.innerHeight={height};globalThis.__motion={motion};globalThis.__dark={dark};globalThis.__navigation={}",trace_js(),cmd["timing"]),
+                &format!("globalThis.__online={};globalThis.__traceJS={};globalThis.innerWidth={viewport};globalThis.innerHeight={height};globalThis.__motion={motion};globalThis.__dark={dark};globalThis.__navigation={}",network_available(),trace_js(),cmd["timing"]),
             )
             .unwrap();
             let url = Url::parse(url).unwrap();
@@ -1626,7 +1656,7 @@ pub fn worker() {
                 let n = n.as_mut().unwrap();
                 // A media button/shortcut carries a user gesture even though it
                 // has no form field id. Background timer ticks still have none.
-                let toggle = cmd["toggle"].as_u64().is_some_and(|id| id <= 4);
+                let toggle = cmd["toggle"].as_u64().is_some_and(|id| id <= 6);
                 let gesture = cmd["id"].as_u64().is_some_and(|id| id > 0) || toggle;
                 // Promise jobs and timers often fetch the first media segment
                 // before creating the MediaSource. This only changes response
@@ -1640,7 +1670,7 @@ pub fn worker() {
             if cmd["id"] == 0 {
                 dynamic_script(&mut c, &mut logs);
             }
-            if let Some(track) = cmd["toggle"].as_u64().filter(|v| *v <= 4) {
+            if let Some(track) = cmd["toggle"].as_u64().filter(|v| *v <= 6) {
                 if let Err(e) = eval_callback(&mut c, &format!("toggleMedia({track})")) {
                     logs.push(e)
                 }

@@ -20,6 +20,7 @@ globalThis.console=Object.fromEntries(['log','info','warn','error','debug'].map(
 globalThis.navigator={userAgent:'Frost/0.1'};
 const preferredLanguages=Object.freeze(['ru-RU','ru','en-US','en']);
 Object.defineProperties(navigator,{
+ onLine:{enumerable:true,get:()=>__online},
  language:{enumerable:true,get:()=>preferredLanguages[0]},
  languages:{enumerable:true,get:()=>preferredLanguages}
 });

@@ -1637,6 +1637,49 @@ fn large_argument_list_survives_nested_calls() {
 }
 
 #[test]
+fn media_waits_for_the_shorter_track_and_resumes_once() {
+    let html = r#"<video></video><script>
+    (()=>{
+    const timers=[],video=document.querySelector('video'),src=new MediaSource();
+    let now=1;
+    globalThis.setTimeout=fn=>timers.push(fn);
+    globalThis.__media=op=>op==='time'?now:1;
+    src.onsourceopen=()=>{
+      const audio=src.addSourceBuffer('audio/webm'),picture=src.addSourceBuffer('video/webm');
+      const ranges=(...values)=>({length:values.length,start:i=>values[i][0],end:i=>values[i][1]});
+      Object.defineProperty(audio,'buffered',{get:()=>ranges([0,5],[6,10])});
+      let end=3;
+      Object.defineProperty(picture,'buffered',{get:()=>ranges([1,end])});
+      for(const event of ['playing','waiting','canplay'])
+        video.addEventListener(event,()=>console.log(event,video.currentTime,video.readyState));
+      video.play();
+      const tick=()=>{for(const task of timers.splice(0))task()};
+      tick();
+      console.log(video.buffered.start(0),video.buffered.end(0));
+      now=3;tick();tick();
+      end=9;tick();tick();
+      console.log(video.buffered.length,video.buffered.end(0),video.buffered.start(1),video.buffered.end(1))
+    };
+    video.src=URL.createObjectURL(src);
+    timers.shift()();
+    })();
+    </script>"#;
+    let record = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    assert_eq!(
+        &record[2].as_array().unwrap()[..7],
+        &[
+            "canplay 1 3",
+            "playing 1 3",
+            "1 3",
+            "waiting 3 2",
+            "canplay 3 3",
+            "playing 3 3",
+            "2 5 6 9"
+        ]
+    );
+}
+
+#[test]
 fn media_key_targets_the_focused_container_of_a_single_unloaded_video() {
     let html = r#"<div tabindex="0"><video></video></div>
     <script>
@@ -1661,11 +1704,16 @@ fn media_key_reaches_site_before_source_attachment() {
  navigator.mediaSession.setActionHandler('play',({action})=>console.log(action));
  toggleMedia(0);
  navigator.mediaSession.setActionHandler('play',null);
+ for(const action of ['seekbackward','seekforward'])
+  navigator.mediaSession.setActionHandler(action,details=>console.log(details.action,details.seekOffset));
+ toggleMedia(5);toggleMedia(6);
  console.log('detached');
  </script>"#;
     let response = run_document(json!({"url":"https://demo.invalid/","html":html}));
     assert_eq!(response[2][0], "play");
-    assert_eq!(response[2][1], "detached");
+    assert_eq!(response[2][1], "seekbackward 5");
+    assert_eq!(response[2][2], "seekforward 5");
+    assert_eq!(response[2][3], "detached");
 }
 
 #[test]

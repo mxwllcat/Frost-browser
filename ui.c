@@ -678,12 +678,15 @@ static void activate_control(GtkWidget *w, Tab *t)
     else if (t->page)
         run_action(t, id);
 }
+// Reserve three action IDs above all DOM control IDs. Keep queued
+// keyboard commands associated with the tab that received the gesture.
+enum { MEDIA_FORWARD = G_MAXUINT - 2, MEDIA_BACK, MEDIA_TOGGLE };
 static void run_action(Tab *t, unsigned id)
 {
-    if (id == G_MAXUINT)
+    if (id >= MEDIA_FORWARD)
     {
         if (!t->page) return;
-        page_toggle(t->page, 0);
+        page_toggle(t->page, id == MEDIA_TOGGLE ? 0 : id == MEDIA_BACK ? 5 : 6);
         id = 0;
     }
     if (t->tick)
@@ -1134,13 +1137,20 @@ static gboolean key(GtkWidget *w, GdkEventKey *e, gpointer data)
     if (e->state & GDK_CONTROL_MASK)
         switch (e->keyval)
         {
+        case GDK_KEY_Left:
+        case GDK_KEY_Right:
         case GDK_KEY_space:
             if (active && (active->page || active->streaming))
             {
+                GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(win));
+                if (e->keyval != GDK_KEY_space && (GTK_IS_EDITABLE(focus) || GTK_IS_TEXT_VIEW(focus)))
+                    break;
+                unsigned action = e->keyval == GDK_KEY_space ? MEDIA_TOGGLE :
+                                  e->keyval == GDK_KEY_Left ? MEDIA_BACK : MEDIA_FORWARD;
                 if (active->streaming)
-                    active->queued = G_MAXUINT;
+                    active->queued = action;
                 else
-                    run_action(active, G_MAXUINT);
+                    run_action(active, action);
                 return TRUE;
             }
             break;

@@ -146,8 +146,12 @@ static double track_command(MediaTrack *p, const char *op, double x)
         return -1;
     if (p->ended)
         return -2;
-    GstClockTime pos = gst_media_source_get_position(p->source);
-    return GST_CLOCK_TIME_IS_VALID(pos) ? (double)pos / GST_SECOND : 0;
+    // The source position includes samples queued ahead of the renderer.
+    // Ask playbin for the sink's presentation position instead.
+    gint64 pos;
+    if (!gst_element_query_position(p->play, GST_FORMAT_TIME, &pos) || pos < 0)
+        return 0;
+    return (double)pos / GST_SECOND;
 }
 double glacier_media(const char *op, unsigned id, int track, const char *mime, const unsigned char *data,
                      size_t len, double x, double y)

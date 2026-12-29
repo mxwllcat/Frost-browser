@@ -32,7 +32,17 @@ function toggleMedia(id){
  // A keyboard media action targets the playing element first, then the
  // first connected track. The page retains ownership of play/pause events.
  const candidates=[...mediaElements.values()].filter(node=>node.isConnected);
- const node=id?mediaElements.get(id):candidates.find(node=>!node.paused)??candidates[0];
+ const node=id>0&&id<=4?mediaElements.get(id):candidates.find(node=>!node.paused)??candidates[0];
+ if(id===5||id===6){
+  const action=id===5?'seekbackward':'seekforward';
+  const handler=mediaHandlers.get(action);
+  if(handler)Promise.resolve(handler({action,seekOffset:5})).catch(console.error);
+  else if(node){
+   const t=Math.max(0,node.currentTime+(id===5?-5:5));
+   node.currentTime=Number.isFinite(node.duration)?Math.min(t,node.duration):t
+  }
+  return
+ }
  if(globalThis.__traceJS)console.log('media key',id,candidates.length,node?.paused);
  if(!id){
   const action=node?node.paused?'play':'pause':navigator.mediaSession.playbackState==='playing'?'pause':'play';
@@ -97,6 +107,41 @@ function bufferCall(buffer,op,mime='',bytes=null,x=0,y=0){
  if(!ref||!ref.id)throw mediaError('InvalidStateError','SourceBuffer removed');
  return __media(op,ref.id,ref.index,mime,bytes,x,y)
 }
+// A player can append audio and video independently. The element has
+// playable data only where all active tracks overlap.
+function playableRanges(source){
+ if(!source||!source.activeSourceBuffers.length)return timeRanges([]);
+ const tracks=Array.from(source.activeSourceBuffers,b=>b.buffered);
+ if(tracks.some(r=>!r.length))return timeRanges([]);
+ const end=Math.max(...tracks.map(r=>r.end(r.length-1)));
+ let common=[[0,end]];
+ for(const ranges of tracks){
+  const next=[];
+  let i=0,j=0;
+  while(i<common.length&&j<ranges.length){
+   const start=Math.max(common[i][0],ranges.start(j));
+   const stop=source.readyState==='ended'&&j===ranges.length-1?end:ranges.end(j);
+   const finish=Math.min(common[i][1],stop);
+   if(start<finish)next.push([start,finish]);
+   if(common[i][1]<=stop)i++;else j++
+  }
+  common=next
+ }
+ return timeRanges(common)
+}
+function notifyProgress(buffer){
+ const source=bufferState.get(buffer).owner;
+ const state=mediaState.get(source),el=mediaElements.get(state.id);
+ if(!el)return;
+ const ranges=buffer.buffered;
+ if(ranges.length){
+  const end=ranges.end(ranges.length-1);
+  if(Number.isNaN(state.duration)||end>state.duration){
+   state.duration=end;mediaEvent(el,'durationchange')
+  }
+ }
+ mediaEvent(el,'progress')
+}
 function runUpdate(buffer,op,bytes,start,end){
  const state=bufferState.get(buffer);
  if(buffer.updating)throw mediaError('InvalidStateError','Busy buffer');
@@ -109,6 +154,7 @@ function runUpdate(buffer,op,bytes,start,end){
    if(!state.pending||!state.id)return;
    if(bufferCall(buffer,'busy')===1){setTimeout(complete,16);return}
    state.pending=false;
+   if(op==='append')notifyProgress(buffer);
    mediaEvent(buffer,'update');
    mediaEvent(buffer,'updateend')
   };
@@ -119,7 +165,7 @@ globalThis.SourceBuffer=class SourceBuffer extends Events{
  constructor(owner,index){
   super();
   if(!mediaState.has(owner))throw TypeError('Illegal constructor');
-  bufferState.set(this,{id:mediaState.get(owner).id,index,pending:false,offset:0})
+  bufferState.set(this,{owner,id:mediaState.get(owner).id,index,pending:false,offset:0})
  }
  get updating(){return bufferState.get(this).pending}
  get buffered(){
@@ -162,7 +208,10 @@ globalThis.MediaSource=class MediaSource extends Events{
   if(state.state!=='open'||[...this.sourceBuffers].some(s=>s.updating))throw mediaError('InvalidStateError','MediaSource busy');
   const seconds=Number(value);
   if(!(seconds>=0)||__media('duration',state.id,0,'',null,seconds)!==1)throw TypeError('Invalid duration');
-  state.duration=seconds
+  if(state.duration===seconds)return;
+  state.duration=seconds;
+  const el=mediaElements.get(state.id);
+  if(el)mediaEvent(el,'durationchange')
  }
  addSourceBuffer(type){
   const state=mediaState.get(this);
@@ -208,6 +257,7 @@ function detachMedia(el){
   src.sourceBuffers.remove(b);src.activeSourceBuffers.remove(b)
  }
  state.id=0;state.state='closed';
+ element.waiting=element.seeking=false;element.lastEvent=0;
  element.url=null;element.attached=false;element.paused=true;element.ready=0;element.time=0;element.source=null;
  if(element.reject)element.reject(mediaError('AbortError','Source detached'));
  element.promise=null;element.reject=null;element.resolve=null;
@@ -245,17 +295,51 @@ function attachMedia(el){
    mediaEvent(el,s.ended?'ended':'error');
    return
   }
-  if(s.seeking&&Math.abs(time-s.time)<.2){s.seeking=false;mediaEvent(el,'seeked')}
-  if(time>s.time||time>0&&s.ready===0||time>0&&s.resolve){
-   if(!s.ready){
-    s.ready=1;mediaEvent(el,'loadedmetadata');s.ready=3;
-    mediaEvent(el,'loadeddata');mediaEvent(el,'canplay')
+  const ranges=el.buffered;
+  let ahead=0;
+  for(let i=0;i<ranges.length;i++){
+   if(ranges.start(i)<=time+.05&&time<=ranges.end(i)){
+    ahead=ranges.end(i)-time;break
    }
-   if(s.resolve){s.resolve();s.promise=s.resolve=s.reject=null;mediaEvent(el,'playing')}
-
-   if(time-(s.lastEvent??0)>.2){s.lastEvent=time;mediaEvent(el,'timeupdate')}
   }
+  // Ignore the old pre-flush position briefly. A slow task may span
+  // the seek and the first few frames, so never wait for an exact match.
+  if(s.seeking&&Math.abs(time-s.time)>.25){
+   if(Date.now()-s.seekStarted<2000){s.timer=setTimeout(poll,50);return}
+   if(globalThis.__traceJS)console.log('media seek position',s.time,time)
+  }
+  // Some demuxers report no time ranges for an initialized live track.
+  // Advancing presentation timestamps still confirm actual playback.
+  const advancing=!s.paused&&!s.waiting&&time>s.time;
   s.time=time;
+  if(s.seeking){s.seeking=false;mediaEvent(el,'seeked')}
+  if(!s.ready&&(ranges.length||advancing)){
+   s.ready=1;mediaEvent(el,'loadedmetadata')
+  }
+  const drained=src.readyState==='ended';
+  const available=ahead>.025||(drained&&ahead>0)||(!ranges.length&&advancing);
+  // EOS can arrive while paused at the last segment boundary. The sinks
+  // must run to drain queued samples and send their final EOS messages.
+  const resume=s.waiting&&!s.paused&&(available||drained);
+  if(resume){
+   if(__media('play',id)!==1){mediaEvent(el,'error');return}
+   s.waiting=false
+  }
+  if(available){
+   if(s.ready<2){s.ready=2;mediaEvent(el,'loadeddata')}
+   if(s.ready<3){s.ready=3;mediaEvent(el,'canplay')}
+   if(resume&&!s.resolve)mediaEvent(el,'playing')
+   if(s.resolve&&!s.paused&&time>0){
+    s.resolve();s.promise=s.resolve=s.reject=null;mediaEvent(el,'playing')
+   }
+  }else if(!drained&&s.ready>=3&&!s.paused){
+   // Freeze both clocks at an underrun. Otherwise late segments are
+   // rendered against elapsed wall time and the decoder drops frames.
+   if(__media('pause',id)===1){
+    s.waiting=true;s.ready=2;mediaEvent(el,'waiting')
+   }
+  }
+  if(Math.abs(time-(s.lastEvent??0))>.2){s.lastEvent=time;mediaEvent(el,'timeupdate')}
   s.timer=setTimeout(poll,s.paused?200:25)
  };
  s.timer=setTimeout(poll,25)
@@ -273,7 +357,7 @@ Object.defineProperties(MediaElement.prototype,{
   if(!Number.isFinite(t))throw TypeError('Invalid time');
   if(id&&__media('seek',id,0,'',null,Math.max(0,t))===1){
    const state=mediaStateFor(this);
-   state.time=t;state.lastEvent=t;state.seeking=true;mediaEvent(this,'seeking')
+   state.time=t;state.lastEvent=t;state.seeking=true;state.seekStarted=Date.now();mediaEvent(this,'seeking')
   }
  }},
  muted:{get(){return mediaStateFor(this).muted},set(v){
@@ -288,15 +372,18 @@ Object.defineProperties(MediaElement.prototype,{
   if(mediaIDs.has(this))__media('volume',mediaIDs.get(this),0,'',null,v);
   mediaEvent(this,'volumechange')
  }},
- buffered:{get(){return mediaStateFor(this).source?.sourceBuffers[0]?.buffered??timeRanges([])}}
+ buffered:{get(){return playableRanges(mediaStateFor(this).source)}}
 });
 MediaElement.prototype.canPlayType=function(type){return MediaSource.isTypeSupported(type)?(String(type).includes('codecs=')?'probably':'maybe'):''};
 MediaElement.prototype.load=function(){detachMedia(this);mediaStateFor(this).url=null;attachMedia(this)};
 MediaElement.prototype.play=function(){
  attachMedia(this);
  const s=mediaStateFor(this),id=mediaIDs.get(this);
- if(!id||__media('play',id)!==1)return Promise.reject(mediaError('NotSupportedError','Media source unavailable'));
- if(s.paused){s.paused=false;mediaEvent(this,'play')}
+ if(!id||(!s.waiting&&__media('play',id)!==1))return Promise.reject(mediaError('NotSupportedError','Media source unavailable'));
+ if(s.paused){
+  s.paused=false;mediaEvent(this,'play');
+  if(s.ready>=3)mediaEvent(this,'playing')
+ }
  if(s.ready>=3)return Promise.resolve();
  return s.promise??=new Promise((resolve,reject)=>{s.resolve=resolve;s.reject=reject})
 };
