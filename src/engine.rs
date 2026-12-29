@@ -313,11 +313,60 @@ fn cors_simple_headers_are_narrow() {
     assert!(!simple_field("x-debug", "hello"));
 }
 
+#[test]
+fn tunnel_routes_reject_nonpublic_targets_before_connect() {
+    unsafe extern "C" {
+        fn frost_public_route(url: *const libc::c_char) -> *mut libc::c_char;
+        fn g_free(data: *mut libc::c_void);
+    }
+    for url in [
+        c"http://8.8.8.8/",
+        c"https://8.8.8.8:8080/",
+        c"https://user@8.8.8.8/",
+        c"https://0.0.0.0/",
+        c"https://127.0.0.1/",
+        c"https://[::1]/",
+        c"https://[::ffff:127.0.0.1]/",
+        c"https://10.1.2.3/",
+        c"https://172.20.1.2/",
+        c"https://192.168.1.2/",
+        c"https://169.254.169.254/",
+        c"https://100.64.1.2/",
+        c"https://198.18.0.1/",
+        c"https://224.0.0.1/",
+    ] {
+        assert!(
+            unsafe { frost_public_route(url.as_ptr()) }.is_null(),
+            "{url:?}"
+        );
+    }
+    // A numeric literal tests routing without opening a socket or using DNS.
+    unsafe {
+        let rule = frost_public_route(c"https://8.8.8.8:443/path".as_ptr());
+        assert!(!rule.is_null());
+        let target = std::ffi::CStr::from_ptr(rule).to_owned();
+        g_free(rule.cast());
+        assert_eq!(target.as_c_str(), c":443:8.8.8.8:443");
+    }
+}
+
+// CURLOPT_CONNECT_TO borrows its list for the entire transfer, including
+// the optional CORS preflight. Drop the isolated curl handle first.
+struct PublicRoute(*mut libc::c_void);
+impl Drop for PublicRoute {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn curl_slist_free_all(list: *mut libc::c_void);
+        }
+        unsafe { curl_slist_free_all(self.0) }
+    }
+}
+
 // The public peer check runs before the HTTP request. A private proxy
 // can also be the peer, so distinguish this case from a server response.
 fn public_transfer_error(error: curl::Error) -> String {
     if error.is_aborted_by_callback() {
-        "Frost отклонил адрес соединения до отправки HTTP-запроса. Для внешнего ресурса требуется публичный адрес, в том числе при использовании прокси.".into()
+        "Frost отклонил адрес соединения до отправки HTTP-запроса. Проверьте публичность адреса назначения и поддержку HTTPS-туннеля настроенным прокси.".into()
     } else {
         error.to_string()
     }
@@ -413,16 +462,21 @@ fn transfer(
         }
         // curl_easy_reset preserves cookies. Never reuse the document handle for another origin.
         let anonymous_post = n.allow_anonymous_post(&url, method, resource);
+        let mut route = PublicRoute(std::ptr::null_mut());
         let mut isolated = (external || anonymous_post).then(Easy::new);
         let h = isolated.as_mut().unwrap_or(&mut n.http);
         h.reset();
         h.url(url.as_str()).map_err(|e| e.to_string())?;
         let before = if external || anonymous_post {
             unsafe extern "C" {
-                fn frost_public_script(h: *mut libc::c_void) -> i32;
+                fn frost_public_script(h: *mut libc::c_void, route: *mut *mut libc::c_void) -> i32;
             }
-            if unsafe { frost_public_script(h.raw().cast()) } != 0 {
-                return Err("Не удалось задать политику внешнего запроса".into());
+            let code = unsafe { frost_public_script(h.raw().cast(), &mut route.0) };
+            if code != 0 {
+                let reason = curl::Error::new(code as _);
+                return Err(format!(
+                    "Не удалось проверить адрес внешнего ресурса: {reason}"
+                ));
             }
             None
         } else {
@@ -635,6 +689,17 @@ fn transfer(
             crate::profile::save(&n.base, &before, crate::profile::current(h));
         }
         let status = h.response_code().map_err(|e| e.to_string())?;
+        if trace_js() && resource == Resource::Fetch && method == "POST" {
+            let mime = h.content_type().ok().flatten().unwrap_or_default();
+            let elapsed = unsafe { g_get_monotonic_time() } - start;
+            eprintln!(
+                "Glacier POST · upload {} B · response {status} {} B · {:.1} ms · {:?}",
+                data.len(),
+                bytes.len(),
+                elapsed as f64 / 1000.,
+                mime.split(';').next().unwrap_or_default()
+            );
+        }
         if resource == Resource::Script {
             n.script_bytes += bytes.len();
         }

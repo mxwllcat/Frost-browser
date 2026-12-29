@@ -293,6 +293,70 @@ fn run_document(cmd: Value) -> Value {
     serde_json::from_slice(&result.stdout).unwrap()
 }
 #[test]
+#[ignore = "requires DNS for example.org and a local CONNECT listener"]
+fn https_proxy_receives_a_numeric_public_target_and_cannot_serve_plaintext() {
+    // The test proxy never connects to an upstream server. Only DNS is real.
+    use std::net::TcpListener;
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = proxy.local_addr().unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_frost"))
+        .arg("--worker")
+        .env("https_proxy", format!("http://{address}"))
+        .env("no_proxy", "")
+        .env_remove("NO_PROXY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let html = r#"<script>
+    fetch('https://example.org/media').then(()=>console.log('unexpected'),()=>console.log('blocked'));
+    </script>"#;
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"url":"https://demo.invalid/","html":html})
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let mut socket = loop {
+        if let Ok((stream, _)) = proxy.accept() {
+            break stream;
+        }
+        assert!(
+            start.elapsed().as_secs() < 8 && child.try_wait().unwrap().is_none(),
+            "missing CONNECT"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(&socket);
+    let mut request = String::new();
+    reader.read_line(&mut request).unwrap();
+    let mut words = request.split_whitespace();
+    assert_eq!(words.next(), Some("CONNECT"));
+    let target: std::net::SocketAddr = words.next().unwrap().parse().unwrap();
+    assert_eq!(target.port(), 443);
+    assert!(!target.ip().is_loopback());
+    assert!(!target.ip().is_unspecified());
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    socket.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n").unwrap();
+    drop(socket);
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let record: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(record[2][0], "blocked");
+}
+
+#[test]
 fn original_watch_document_is_default() {
     let html = r#"<ytd-app>Hello</ytd-app><script>var ytInitialData={"contents":[]};console.log("app booted")</script>"#;
     let page =

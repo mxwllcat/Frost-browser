@@ -344,8 +344,10 @@ static void fetch(GTask *task, gpointer src, gpointer data, GCancellable *c)
     curl_easy_setopt(h, CURLOPT_WRITEDATA, j);
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, j->error);
     curl_easy_setopt(h, CURLOPT_FAILONERROR, 1L);
-    if (j->anonymous_image && frost_public_script(h) != CURLE_OK) {
+    struct curl_slist *route = NULL;
+    if (j->anonymous_image && frost_public_script(h, &route) != CURLE_OK) {
         curl_easy_cleanup(h);
+        curl_slist_free_all(route);
         g_task_return_boolean(task, FALSE);
         return;
     }
@@ -390,6 +392,7 @@ static void fetch(GTask *task, gpointer src, gpointer data, GCancellable *c)
         j->url = copy;
     }
     curl_easy_cleanup(h);
+    curl_slist_free_all(route);
     curl_slist_free_all(headers);
     if (!j->picture && !j->mark && result == CURLE_OK && !g_cancellable_is_cancelled(c))
         j->page = page_start(j->url, j->data->data, j->data->len, j->dark, j->viewport, j->height, j->motion, timing);

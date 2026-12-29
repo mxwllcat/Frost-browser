@@ -69,12 +69,10 @@ static const char *version_name(long v)
         return "—";
     }
 }
-// Check the address selected by curl before sending a cross-origin request.
-static int public_script_peer(void *data, char *peer, char *local, int port, int local_port)
+// Direct transfers validate the connected peer. A CONNECT proxy is the
+// transport peer, so validate the destination before building its tunnel.
+static gboolean public_address(GInetAddress *addr)
 {
-    GInetAddress *addr = g_inet_address_new_from_string(peer);
-    if (!addr)
-        return CURL_PREREQFUNC_ABORT;
     const guint8 *ip = g_inet_address_to_bytes(addr);
     gboolean allowed = !g_inet_address_get_is_any(addr) && !g_inet_address_get_is_loopback(addr) &&
                        !g_inet_address_get_is_link_local(addr) && !g_inet_address_get_is_site_local(addr) &&
@@ -82,13 +80,95 @@ static int public_script_peer(void *data, char *peer, char *local, int port, int
     if (g_inet_address_get_family(addr) == G_SOCKET_FAMILY_IPV6)
         allowed &= (ip[0] & 0xe0) == 0x20;
     else
-        allowed &= ip[0] != 0 && ip[0] < 224 && !(ip[0] == 100 && (ip[1] & 0xc0) == 64);
-    g_object_unref(addr);
-    return allowed ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT;
+        allowed &= ip[0] != 0 && ip[0] < 224 && !(ip[0] == 100 && (ip[1] & 0xc0) == 64) &&
+                   !(ip[0] == 198 && (ip[1] & 0xfe) == 18);
+    return allowed;
 }
-int frost_public_script(CURL *h)
+static int public_script_peer(void *data, char *peer, char *local, int port, int local_port)
 {
-    return curl_easy_setopt(h, CURLOPT_PREREQFUNCTION, public_script_peer);
+    // Only the pinned route can supply this handle. NO_PROXY may still
+    // select a direct connection, which must pass the normal address test.
+    if (data)
+    {
+        long status = 0;
+        if (curl_easy_getinfo(data, CURLINFO_HTTP_CONNECTCODE, &status) != CURLE_OK)
+            return CURL_PREREQFUNC_ABORT;
+        if (status)
+            return status == 200 ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT;
+    }
+    g_autoptr(GInetAddress) addr = g_inet_address_new_from_string(peer);
+    return addr && public_address(addr) ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT;
+}
+
+// Only the process configuration can select a proxy. libcurl still applies
+// NO_PROXY, the original URL's SNI, certificate checks and HTTP authority.
+static const char *https_tunnel_proxy(void)
+{
+    const char *names[] = {"https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"};
+    for (guint i = 0; i < G_N_ELEMENTS(names); i++)
+    {
+        const char *value = g_getenv(names[i]);
+        if (value && *value)
+            return (!g_ascii_strncasecmp(value, "http://", 7) ||
+                    !g_ascii_strncasecmp(value, "https://", 8)) ? value : NULL;
+    }
+    return NULL;
+}
+char *frost_public_route(const char *url)
+{
+    g_autoptr(GUri) uri = g_uri_parse(url, G_URI_FLAGS_ENCODED, NULL);
+    if (!uri || !g_uri_get_scheme(uri) || g_ascii_strcasecmp(g_uri_get_scheme(uri), "https") ||
+        (g_uri_get_port(uri) != -1 && g_uri_get_port(uri) != 443) || g_uri_get_userinfo(uri))
+        return NULL;
+    const char *host = g_uri_get_host(uri);
+    if (!host || !*host || !strchr(host, '.') || strpbrk(host, "[]:%"))
+        return NULL;
+    g_autoptr(GResolver) resolver = g_resolver_get_default();
+    GList *addresses = g_resolver_lookup_by_name(resolver, host, NULL, NULL);
+    if (!addresses)
+        return NULL;
+    GInetAddress *chosen = addresses->data;
+    for (GList *it = addresses; it; it = it->next)
+    {
+        if (!public_address(it->data))
+        {
+            g_resolver_free_addresses(addresses);
+            return NULL;
+        }
+        if (g_inet_address_get_family(chosen) != G_SOCKET_FAMILY_IPV4 &&
+            g_inet_address_get_family(it->data) == G_SOCKET_FAMILY_IPV4)
+            chosen = it->data;
+    }
+    // Match any spelling of this one host, including IDNA differences
+    // between GLib and curl. Isolated handles never follow redirects.
+    g_autofree char *ip = g_inet_address_to_string(chosen);
+    char *rule = g_inet_address_get_family(chosen) == G_SOCKET_FAMILY_IPV6
+                 ? g_strdup_printf(":443:[%s]:443", ip)
+                 : g_strdup_printf(":443:%s:443", ip);
+    g_resolver_free_addresses(addresses);
+    return rule;
+}
+int frost_public_script(CURL *h, struct curl_slist **route)
+{
+    CURLcode code = curl_easy_setopt(h, CURLOPT_PREREQFUNCTION, public_script_peer);
+    const char *proxy = https_tunnel_proxy();
+    if (code != CURLE_OK || !proxy)
+        return code;
+    char *url = NULL;
+    if (curl_easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &url) != CURLE_OK || !url)
+        return CURLE_URL_MALFORMAT;
+    g_autofree char *rule = frost_public_route(url);
+    if (!rule)
+        return CURLE_COULDNT_RESOLVE_HOST;
+    *route = curl_slist_append(NULL, rule);
+    if (!*route)
+        return CURLE_OUT_OF_MEMORY;
+    if ((code = curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0L)) != CURLE_OK ||
+        (code = curl_easy_setopt(h, CURLOPT_PROXY, proxy)) != CURLE_OK ||
+        (code = curl_easy_setopt(h, CURLOPT_HTTPPROXYTUNNEL, 1L)) != CURLE_OK ||
+        (code = curl_easy_setopt(h, CURLOPT_CONNECT_TO, *route)) != CURLE_OK)
+        return code;
+    return curl_easy_setopt(h, CURLOPT_PREREQDATA, h);
 }
 long frost_http_version(CURL *h)
 {
