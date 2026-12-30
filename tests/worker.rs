@@ -1701,6 +1701,49 @@ fn large_argument_list_survives_nested_calls() {
 }
 
 #[test]
+fn first_play_settles_if_a_slow_task_spans_the_entire_first_segment() {
+    let html = r#"<video></video><script>
+    (()=>{
+      const timers=[],video=document.querySelector('video'),src=new MediaSource();
+      let now=0,end=0;
+      globalThis.setTimeout=fn=>timers.push(fn);
+      globalThis.__media=op=>op==='time'?now:op==='dimensions'?640*65536+360:1;
+      src.onsourceopen=()=>{
+        const track=src.addSourceBuffer('video/webm');
+        Object.defineProperty(track,'buffered',{get:()=>({
+          length:+!!end,start:()=>0,end:()=>end
+        })});
+        for(const name of ['playing','waiting','canplay'])
+          video.addEventListener(name,()=>console.log(name,video.currentTime));
+        video.play().then(()=>console.log('started'));
+        const tick=()=>{for(const task of timers.splice(0))task()};
+        tick();
+        console.log('before frames');
+        now=end=4;tick();tick();
+        console.log('boundary');
+        end=10;tick();tick()
+      };
+      video.src=URL.createObjectURL(src);timers.shift()()
+    })()
+    </script>"#;
+    let page = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    let entries = page[2].as_array().unwrap();
+    assert_eq!(
+        entries.get(..7).unwrap_or(entries),
+        &[
+            "before frames",
+            "canplay 4",
+            "playing 4",
+            "waiting 4",
+            "boundary",
+            "canplay 4",
+            "playing 4",
+        ]
+    );
+    assert_eq!(entries.iter().filter(|v| *v == "started").count(), 1);
+}
+
+#[test]
 fn media_waits_for_the_shorter_track_and_resumes_once() {
     let html = r#"<video></video><script>
     (()=>{

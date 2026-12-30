@@ -325,15 +325,18 @@ function attachMedia(el){
    if(Date.now()-s.seekStarted<2000){s.timer=setTimeout(poll,50);return}
    if(globalThis.__traceJS)console.log('media seek position',s.time,time)
   }
-  // Some demuxers report no time ranges for an initialized live track.
-  // Advancing presentation timestamps still confirm actual playback.
-  const advancing=!s.paused&&!s.waiting&&time>s.time;
+  // A slow JS task can span an entire segment. The first poll then
+  // lands exactly at the buffer end even though frames were presented.
+  // Exclude seeks: a position change alone does not confirm playback.
+  const advancing=!s.paused&&!s.waiting&&!s.seeking&&time>s.time;
+  const started=advancing&&s.resolve&&size>0;
   s.time=time;
   if(s.seeking){s.seeking=false;mediaEvent(el,'seeked')}
   if(!s.ready&&(ranges.length||advancing)){
    s.ready=1;mediaEvent(el,'loadedmetadata')
   }
   const drained=src.readyState==='ended';
+  // Some live demuxers initially expose no ranges at all.
   const available=ahead>.025||(drained&&ahead>0)||(!ranges.length&&advancing);
   // EOS can arrive while paused at the last segment boundary. The sinks
   // must run to drain queued samples and send their final EOS messages.
@@ -342,14 +345,15 @@ function attachMedia(el){
    if(__media('play',id)!==1){mediaEvent(el,'error');return}
    s.waiting=false
   }
-  if(available){
+  if(available||started){
    if(s.ready<2){s.ready=2;mediaEvent(el,'loadeddata')}
    if(s.ready<3){s.ready=3;mediaEvent(el,'canplay')}
    if(resume&&!s.resolve)mediaEvent(el,'playing')
    if(s.resolve&&!s.paused&&time>0){
     s.resolve();s.promise=s.resolve=s.reject=null;mediaEvent(el,'playing')
    }
-  }else if(!drained&&s.ready>=3&&!s.paused){
+  }
+  if(!available&&!drained&&s.ready>=3&&!s.paused){
    // Freeze both clocks at an underrun. Otherwise late segments are
    // rendered against elapsed wall time and the decoder drops frames.
    if(__media('pause',id)===1){
