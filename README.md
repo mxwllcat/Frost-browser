@@ -248,6 +248,6 @@ Glacier сохраняет теги скриптов в DOM, разрешает 
 
 <div align="center">
 
-**Frost — Your web. Your resources.**
+**Frost - Your web. Your resources.**
 
 </div>
