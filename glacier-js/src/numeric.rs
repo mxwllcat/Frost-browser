@@ -1,0 +1,180 @@
+//! A numeric path for side-effect-free arithmetic inside loops. Validate the
+//! entire loop before the first write. There are no calls, property accesses,
+//! new bindings, closures or type changes on this path. All other loops keep
+//! the normal interpreter's coercions and lexical environment semantics.
+use super::{Host, Id, Node, Result, Value::Number, Vm};
+
+type Slot = (usize, usize);
+
+enum Op {
+    Load(Slot),
+    Constant(f64),
+    Calculate(fn(f64, f64) -> f64),
+    Store(Slot),
+}
+
+fn arithmetic(op: &str) -> Option<Op> {
+    Some(Op::Calculate(match op {
+        "+" => |x, y| x + y,
+        "-" => |x, y| x - y,
+        "*" => |x, y| x * y,
+        "/" => |x, y| x / y,
+        "%" => |x, y| x % y,
+        _ => return None,
+    }))
+}
+
+struct Code {
+    operations: Vec<Op>,
+    cost: usize,
+}
+
+impl<H: Host> Vm<'_, H> {
+    fn numeric_slot(&self, id: Id, env: usize) -> Option<Slot> {
+        let Node::Name(key) = self.program.nodes[id] else {
+            return None;
+        };
+        let slot = self.lookup(env, key)?;
+        matches!(self.scopes[slot.0].bindings[slot.1].1, Number(_)).then_some(slot)
+    }
+
+    fn emit_number(&self, id: Id, env: usize, code: &mut Code, depth: u8) -> Option<()> {
+        if depth > 24 || code.operations.len() > 256 {
+            return None;
+        }
+        code.cost += 1;
+        match self.program.nodes[id] {
+            Node::Number(x) => code.operations.push(Op::Constant(x)),
+            Node::Name(_) => code.operations.push(Op::Load(self.numeric_slot(id, env)?)),
+            Node::Binary(op, a, b) => {
+                self.emit_number(a, env, code, depth + 1)?;
+                self.emit_number(b, env, code, depth + 1)?;
+                code.operations.push(arithmetic(op)?);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn emit_statement(&self, id: Id, env: usize, code: &mut Code) -> Option<()> {
+        let slot = match self.program.nodes[id] {
+            Node::Assign(op, key, rhs) => {
+                let slot = self.numeric_slot(key, env)?;
+                if op != "=" {
+                    code.operations.push(Op::Load(slot))
+                }
+                self.emit_number(rhs, env, code, 0)?;
+                if op != "=" {
+                    code.operations.push(arithmetic(op.strip_suffix('=')?)?)
+                }
+                slot
+            }
+            Node::Update(key, delta, _) => {
+                let slot = self.numeric_slot(key, env)?;
+                code.operations.push(Op::Load(slot));
+                code.operations.push(Op::Constant(delta));
+                code.operations.push(arithmetic("+")?);
+                slot
+            }
+            _ => return None,
+        };
+        if self.scopes[slot.0].bindings[slot.1].2 {
+            return None;
+        }
+        code.cost += 1;
+        code.operations.push(Op::Store(slot));
+        Some(())
+    }
+
+    fn compile_loop(
+        &self,
+        env: usize,
+        test: Id,
+        body: Id,
+        next: Option<Id>,
+    ) -> Option<(Code, Code)> {
+        let Node::Binary(op, left, right) = self.program.nodes[test] else {
+            return None;
+        };
+        let mut condition = Code {
+            operations: vec![],
+            cost: 1,
+        };
+        self.emit_number(left, env, &mut condition, 0)?;
+        self.emit_number(right, env, &mut condition, 0)?;
+        condition.operations.push(Op::Calculate(match op {
+            "<" => |x, y| u8::from(x < y) as f64,
+            ">" => |x, y| u8::from(x > y) as f64,
+            "<=" => |x, y| u8::from(x <= y) as f64,
+            ">=" => |x, y| u8::from(x >= y) as f64,
+            "===" | "==" => |x, y| u8::from(x == y) as f64,
+            "!==" | "!=" => |x, y| u8::from(x != y) as f64,
+            _ => return None,
+        }));
+        let mut step = Code {
+            operations: vec![],
+            cost: 0,
+        };
+        if let Node::Block(stmts) = &self.program.nodes[body] {
+            step.cost += 1;
+            for &stmt in stmts {
+                self.emit_statement(stmt, env, &mut step)?
+            }
+        } else {
+            self.emit_statement(body, env, &mut step)?;
+        }
+        if let Some(update) = next {
+            self.emit_statement(update, env, &mut step)?;
+        }
+        Some((condition, step))
+    }
+
+    pub(super) fn numeric_loop(
+        &mut self,
+        env: usize,
+        test: Id,
+        body: Id,
+        next: Option<Id>,
+    ) -> Result<bool> {
+        let Some((condition, step)) = self.compile_loop(env, test, body, next) else {
+            return Ok(false);
+        };
+        // The emitter bounds expression height and stores consume one result.
+        let mut stack = [0f64; 32];
+        loop {
+            for code in [&condition, &step] {
+                self.fuel = self
+                    .fuel
+                    .checked_sub(code.cost)
+                    .ok_or("interpreter limit")?;
+                let mut top = 0;
+                for op in &code.operations {
+                    match *op {
+                        Op::Load((scope, slot)) => {
+                            let Number(x) = self.scopes[scope].bindings[slot].1 else {
+                                unreachable!()
+                            };
+                            stack[top] = x;
+                            top += 1;
+                        }
+                        Op::Constant(n) => {
+                            stack[top] = n;
+                            top += 1;
+                        }
+                        Op::Calculate(f) => {
+                            top -= 1;
+                            stack[top - 1] = f(stack[top - 1], stack[top]);
+                        }
+                        Op::Store((scope, slot)) => {
+                            top -= 1;
+                            self.scopes[scope].bindings[slot].1 = Number(stack[top])
+                        }
+                    }
+                }
+                if top == 1 && stack[0] == 0. {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}

@@ -107,3 +107,76 @@ fn classic_script_bindings() {
     assert!(parse("'use strict'; missing=1").is_err());
     assert!(execute(&parse("let a=1; try{throw 0}finally{a=3}").unwrap()).is_err());
 }
+
+#[test]
+fn arithmetic_loops_check_types_before_writing() {
+    assert_eq!(js("let a=3,b=1;for(let i=0;i<5;i++){a=a*2; b+=a} b"), "187");
+    assert_eq!(js("let s='';for(let i=0;i<4;i++){s+=i} s"), "0123");
+    assert_eq!(js("let a=1;let i=3;while(i>0){a*=i;i--} a"), "6");
+    assert_eq!(
+        js("let x=2; function f(){return 2} for(let k=1;k<=2;k++){x+=1;x+=f()}x"),
+        "8"
+    );
+    assert!(execute(&parse("const x=1;for(let y=0;y<2;y++){x=4}").unwrap()).is_err());
+}
+
+#[test]
+fn json_and_array_iteration() {
+    assert_eq!(
+        js("JSON.parse('{\"a\":[1,2,3]}').a.map(x=>2*x).join(':')"),
+        "2:4:6"
+    );
+    assert_eq!(
+        js("JSON.stringify({b:2,a:1,c:undefined,items:[null,undefined]})"),
+        r#"{"b":2,"a":1,"items":[null,null]}"#
+    );
+    assert!(execute(&parse("const x={};x.x=x;JSON.stringify(x)").unwrap()).is_err());
+    assert_eq!(js("' Hello '.trim().toUpperCase()"), "HELLO");
+}
+
+#[test]
+fn imports_are_live_and_immutable() {
+    use glacier_js::{parse_module, Vm};
+    let classic = parse("let total=0;").unwrap();
+    let a = parse_module("export let n=1;export function inc(){n+=2}", 1024).unwrap();
+    let b = parse_module(
+        "import {inc,n as value} from './a';inc(); total=value;",
+        1024,
+    )
+    .unwrap();
+    let c = parse_module("import {n} from './a';n=9", 1024).unwrap();
+    let mut vm = Vm::new(&classic, ());
+    vm.script(&classic).unwrap();
+    let exports = vm.module(&a, "https://demo.invalid/a", &[]).unwrap();
+    vm.module(&b, "https://demo.invalid/b", std::slice::from_ref(&exports))
+        .unwrap();
+    assert!(vm.module(&c, "https://demo.invalid/c", &[exports]).is_err());
+    let read = parse("total").unwrap();
+    assert_eq!(vm.script(&read).unwrap().number().unwrap(), 3.);
+}
+
+#[test]
+fn utf16_direct_eval_and_dynamic_closures() {
+    assert_eq!(
+        js(r#"'\uD800' < '\uDC00' && '\u{10000}' < '\uFFFF'"#),
+        "true"
+    );
+    assert_eq!(js(r#"'\uD800' + '\uDC00' === '\u{10000}'"#), "true");
+    assert_eq!(
+        js(r#"function f(x){return eval("()=>x+1")} const g=f(41); g()"#),
+        "42"
+    );
+    assert_eq!(
+        js(r#"let n=4; function f(n){return new Function('a','return a+n')(1)} f(70)"#),
+        "5"
+    );
+    assert_eq!(
+        js(r#"const d=new Date(-1); d.toISOString()"#),
+        "1969-12-31T23:59:59.999Z"
+    );
+    assert_eq!(
+        js("new Date(951782400000).toISOString()"),
+        "2000-02-29T00:00:00.000Z"
+    );
+    assert_eq!(js("let d=new Date(3);d.setTime(1); d.getTime()"), "1");
+}

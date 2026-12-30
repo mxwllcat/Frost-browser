@@ -1,4 +1,4 @@
-// One same-origin event stream per document. The network thread never touches Boa.
+// One same-origin event stream per document. The network thread never touches the VM.
 use curl::easy::Easy;
 use serde_json::{json, Value};
 use std::{

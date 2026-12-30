@@ -1,5 +1,5 @@
 // Merge only changed cookies under a per-origin lock, so a stale tab cannot
-// resurrect a session deleted by another tab. Never expose HttpOnly to Boa.
+// resurrect a session deleted by another tab. Never expose HttpOnly to page scripts.
 use curl::easy::Easy;
 use std::{
     collections::BTreeMap,

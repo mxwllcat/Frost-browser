@@ -1,0 +1,310 @@
+//! Native document integration. Use the same line protocol as the GUI.
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+fn worker(commands: &[Value]) -> Vec<Value> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_frost"))
+        .arg("--worker")
+        .env_remove("FROST_GLACIER_JS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut sender = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut frames = vec![];
+    for command in commands {
+        writeln!(sender, "{command}").unwrap();
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        frames.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+    drop(sender);
+    assert!(child.wait().unwrap().success());
+    frames
+}
+
+fn document(html: &str) -> Value {
+    json!({"html":html,"url":"https://demo.invalid/page","javascript":true})
+}
+
+#[test]
+fn explicit_opt_in_and_static_recovery() {
+    let mut cmd = document("<title>HTML</title><p>visible</p><script>document.title='JS'</script>");
+    cmd["javascript"] = json!(false);
+    let mut enabled = cmd.clone();
+    enabled["javascript"] = json!(true);
+    let mut recovery = enabled.clone();
+    recovery["static"] = json!(true);
+    let output = worker(&[cmd, enabled, recovery]);
+    assert_eq!(output[0][0], "HTML");
+    assert_eq!(output[1][0], "JS");
+    assert_eq!(output[2][0], "HTML");
+}
+
+#[test]
+fn parallel_parse_preserves_globals_closures_and_order() {
+    let mut scripts =
+        String::from("<title>X</title><div></div><script>let n=0; const add=x=>{n=n+x;};</script>");
+    for i in 0..28 {
+        scripts.push_str(&format!("<script>add({i});</script>"));
+    }
+    scripts.push_str(
+        "<script>document.title=String(n);document.querySelector('div').textContent=n</script>",
+    );
+    let frames = worker(&[document(&scripts)]);
+    assert_eq!(frames[0][0], "378", "{}", frames[0][2]);
+    assert!(frames[0][1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r[3] == "378"));
+}
+
+#[test]
+fn node_identity_attributes_dom_events_and_callbacks() {
+    let html = r#"<title>before</title><style>.ok{color:green}</style>
+    <p id='out'></p><button id='b'>run</button>
+    <script>
+    let button=document.querySelector('button#b');
+    const output=document.getElementById('out');
+    document.addEventListener('DOMContentLoaded',()=>{document.title=document.readyState});
+    </script><script>
+    button.addEventListener('click',e=>{
+        if(e.target===button){
+            output.classList.add('ok');output.dataset.longKey='yes';
+            output.replaceChildren('clicked');
+            console.log(e.type);
+        }
+    })
+    </script>"#;
+    let cmd = document(html);
+    let first = worker(std::slice::from_ref(&cmd));
+    let button = first[0][1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r[1] == "button")
+        .unwrap();
+    let id = button[2]["data-frost"]
+        .as_str()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let frames = worker(&[cmd, json!({"id":id,"fields":{}})]);
+    assert_eq!(frames[0][0], "interactive", "{}", frames[0][2]);
+    assert_eq!(frames[1][2], json!(["click"]));
+    assert!(frames[1][1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row[3] == "clicked"));
+    let p = frames[1][1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row[1] == "p")
+        .unwrap();
+    assert_eq!(p[2]["data-long-key"], "yes");
+    assert!(p[2]["style"].as_str().unwrap().contains("color:green"));
+}
+
+#[test]
+fn callback_chains_and_timers_run_between_tasks() {
+    let frames = worker(&[
+        document(
+            r#"<script>
+    console.log("script");
+    Promise.resolve(4).then(x=>x+5).then(v=>console.log(v));
+    setTimeout(()=>{document.title='timer';},0);
+    </script><script>console.log(document.readyState)</script>"#,
+        ),
+        json!({"id":0}),
+    ]);
+    assert_eq!(frames[0][2][0], "script");
+    assert_eq!(frames[0][2][1], "9");
+    assert_eq!(frames[0][2][2], "loading");
+    assert_eq!(frames[1][0], "timer", "{}", frames[1]);
+}
+
+#[test]
+fn modules_have_distinct_scopes_and_import_meta() {
+    let frame = worker(&[document(
+        r#"<script type="module">const v=4;document.title=import.meta.url;</script>
+        <script type="module">const v=9;document.body.append(v)</script>"#,
+    )]);
+    assert_eq!(frame[0][0], "https://demo.invalid/page", "{}", frame[0][2]);
+    assert!(frame[0][1].as_array().unwrap().iter().any(|r| r[3] == "9"));
+}
+
+#[test]
+fn foreign_fetch_uses_the_existing_policy() {
+    let output=worker(&[document("<script>fetch('http://other.invalid/private').then(()=>{document.title='unexpected'}).catch(()=>{document.title='rejected'})</script>")]);
+    assert_eq!(output[0][0], "rejected", "{}", output[0][2]);
+}
+
+#[test]
+fn native_layout_and_css_react_to_mutation() {
+    let output = worker(&[document(
+        r#"<style>.wide{width:128px;color:red}</style><div></div>
+        <script>
+        const box=document.querySelector('div');
+        box.className='wide';
+        console.log(getComputedStyle(box).color);
+        console.log(box.getBoundingClientRect().width);
+        box.style.width='231px';
+        console.log(box.getBoundingClientRect().width);
+        </script>"#,
+    )]);
+    assert_eq!(
+        &output[0][2].as_array().unwrap()[..3],
+        &json!(["red", "128", "231"]).as_array().unwrap()[..]
+    );
+}
+
+#[test]
+fn same_origin_fetch_text_promise_and_module_dependencies() {
+    use std::{
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", server.local_addr().unwrap());
+    server.set_nonblocking(true).unwrap();
+    let task = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut paths = Vec::new();
+        while paths.len() < 3 && Instant::now() < deadline {
+            let (mut client, _) = match server.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            client.set_nonblocking(false).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut reader = BufReader::new(&client);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let url = line.split_whitespace().nth(1).unwrap().to_string();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let response = match url.as_str() {
+                "/js/main.js" => {
+                    "import {counter,add} from './math.js'; add(2); console.log(counter);"
+                }
+                "/js/math.js" => "export let counter=3;export function add(n){counter+=n};",
+                "/data" => r#"{"info":{"title":"from network"}}"#,
+                _ => panic!("unexpected request {url}"),
+            };
+            paths.push(url);
+            write!(client,"HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",response.len()).unwrap();
+        }
+        paths
+    });
+    let mut cmd = document(
+        r#"<script type="module" src="/js/main.js"></script>
+    <script>fetch('/data').then(r=>r.json()).then(data=>{document.title=data.info.title;});</script>"#,
+    );
+    cmd["url"] = json!(base);
+    let response = worker(&[cmd]);
+    let paths = task.join().unwrap();
+    assert_eq!(paths.len(), 3, "{response:?}");
+    assert_eq!(response[0][0], "from network", "{response:?}");
+    assert_eq!(response[0][2][0], "5", "{response:?}");
+}
+
+#[test]
+fn event_identifiers_and_web_api_policy_cannot_be_forged() {
+    let result = worker(&[document(
+        r#"<button>start</button>
+       <script>let n=document.querySelector('button');n.addEventListener('click',()=>{document.title='called'});
+        n.dispatchEvent(new Event('click'));console.log(typeof WebSocket,typeof EventSource);</script>
+       <script>document.body.appendChild({nodeType:1})</script>
+       <script>document.location.href='https://other.invalid/'</script>"#,
+    )]);
+    assert_eq!(result[0][0], "called", "{result:?}");
+    assert_eq!(result[0].as_array().unwrap().len(), 4);
+    assert!(result[0][2].to_string().contains("expected node"));
+    assert!(result[0][2].to_string().contains("navigation denied"));
+}
+
+#[test]
+fn window_properties_are_shared_across_scripts() {
+    let output = worker(&[document(
+        r#"<script>globalThis.state={n:1}</script>
+        <script>state.n+=1; document.title=String(window.state.n)</script>"#,
+    )]);
+    assert_eq!(output[0][0], "2", "{}", output[0][2]);
+}
+
+#[test]
+fn classic_and_module_downloads_overlap_and_respect_execution_order() {
+    use std::{
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    // Withhold both responses until both requests arrive. A sequential
+    // loader would time out regardless of eventual execution order.
+    let server = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut clients = vec![];
+        while clients.len() < 2 {
+            match listener.accept() {
+                Ok((client, _)) => {
+                    client.set_nonblocking(false).unwrap();
+                    client
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&client);
+                    let mut first = String::new();
+                    reader.read_line(&mut first).unwrap();
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let body = match first.split_whitespace().nth(1).unwrap() {
+                        "/a.js" => "document.title='classic'",
+                        "/b.js" => "document.title+=' module'",
+                        other => panic!("unexpected request {other}"),
+                    };
+                    clients.push((client, body));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < until,
+                        "classic and module requests were serialized"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        for (mut client, body) in clients {
+            write!(client,"HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let mut page =
+        document("<script type='module' src='/b.js'></script><script src='/a.js'></script>");
+    page["url"] = json!(base);
+    let response = worker(&[page]);
+    server.join().unwrap();
+    assert_eq!(response[0][0], "classic module", "{}", response[0][2]);
+}

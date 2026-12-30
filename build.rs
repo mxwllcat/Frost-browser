@@ -8,7 +8,6 @@ fn main() {
     println!("cargo:rerun-if-changed=scene.h");
     println!("cargo:rerun-if-changed=chrome.css");
     println!("cargo:rerun-if-changed=media.h");
-    println!("cargo:rerun-if-changed=src/media.js");
     println!("cargo:rerun-if-changed=mse.h");
     let out = std::env::var("OUT_DIR").unwrap();
     let flags = Command::new("pkg-config")

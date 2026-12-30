@@ -1,5 +1,4 @@
 mod layout;
-mod modules;
 mod mse;
 mod profile;
 mod script_policy;
@@ -46,7 +45,13 @@ fn main() {
         engine::worker();
         return;
     }
-    let url = CString::new(std::env::args().nth(1).unwrap_or_default()).unwrap();
+    let mut args = std::env::args().skip(1);
+    let mut url = args.next();
+    if url.as_deref() == Some("--glacier-js") {
+        std::env::set_var("FROST_GLACIER_JS", "1");
+        url = args.next();
+    }
+    let url = CString::new(url.unwrap_or_default()).unwrap();
     unsafe { browser(url.as_ptr()) }
 }
 #[derive(Clone)]

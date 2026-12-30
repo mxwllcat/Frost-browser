@@ -7,6 +7,7 @@ pub(crate) type Id = usize;
 pub(crate) enum Node<'a> {
     Number(f64),
     Text(String),
+    Units(Vec<u16>),
     Bool(bool),
     Null,
     Name(&'a str),
@@ -32,13 +33,23 @@ pub(crate) enum Node<'a> {
     Empty,
 }
 
+pub struct Import<'a> {
+    pub specifier: String,
+    pub(crate) names: Vec<(&'a str, &'a str)>,
+}
+
 pub struct Program<'a> {
+    pub imports: Vec<Import<'a>>,
+    pub(crate) exports: Vec<(&'a str, &'a str)>,
     pub(crate) nodes: Vec<Node<'a>>,
     pub(crate) root: Id,
     pub(crate) source: &'a str,
 }
 
 struct Parser<'a> {
+    imports: Vec<Import<'a>>,
+    exports: Vec<(&'a str, &'a str)>,
+    module: bool,
     lexer: Lexer<'a>,
     token: &'a str,
     nodes: Vec<Node<'a>>,
@@ -46,6 +57,7 @@ struct Parser<'a> {
     functions: usize,
     newline: bool,
     last_end: usize,
+    max_nodes: usize,
 }
 
 fn identifier(s: &str) -> bool {
@@ -53,7 +65,19 @@ fn identifier(s: &str) -> bool {
 }
 
 pub fn parse(src: &str) -> Result<Program<'_>> {
+    parse_limited(src, usize::MAX)
+}
+pub fn parse_limited(src: &str, max_nodes: usize) -> Result<Program<'_>> {
+    parse_source(src, max_nodes, false)
+}
+pub fn parse_module(src: &str, max_nodes: usize) -> Result<Program<'_>> {
+    parse_source(src, max_nodes, true)
+}
+fn parse_source(src: &str, max_nodes: usize, module: bool) -> Result<Program<'_>> {
     let mut p = Parser {
+        module,
+        imports: vec![],
+        exports: vec![],
         lexer: Lexer::new(src),
         token: "",
         nodes: Vec::new(),
@@ -61,12 +85,15 @@ pub fn parse(src: &str) -> Result<Program<'_>> {
         functions: 0,
         newline: false,
         last_end: 0,
+        max_nodes,
     };
     p.advance()?;
     let root = p
         .list("", true)
         .map_err(|msg| format!("{msg} at byte {}", p.lexer.offset() - p.token.len()))?;
     Ok(Program {
+        imports: p.imports,
+        exports: p.exports,
         source: src,
         nodes: p.nodes,
         root,
@@ -80,6 +107,9 @@ impl<'a> Parser<'a> {
         id
     }
     fn advance(&mut self) -> Result<&'a str> {
+        if self.nodes.len() >= self.max_nodes {
+            return Err("syntax tree limit".into());
+        }
         let prev = self.token;
         let end = self.lexer.offset();
         self.last_end = end;
@@ -119,7 +149,11 @@ impl<'a> Parser<'a> {
     fn list(&mut self, end: &str, directives: bool) -> Result<Id> {
         let mut items = vec![];
         while self.token != end {
-            items.push(self.statement()?);
+            if self.module && end.is_empty() && matches!(self.token, "import" | "export") {
+                items.push(self.module_item()?)
+            } else {
+                items.push(self.statement()?);
+            }
         }
         if directives {
             for &id in &items {
@@ -140,6 +174,51 @@ impl<'a> Parser<'a> {
         let value = self.expr(1)?;
         self.expect(")")?;
         Ok(value)
+    }
+    fn module_item(&mut self) -> Result<Id> {
+        let kind = self.advance()?;
+        if kind == "export" && self.token != "{" {
+            if !matches!(self.token, "function" | "const" | "let" | "var") {
+                return Err("unsupported export".into());
+            }
+            let declaration = self.statement()?;
+            let Node::Declare(_, vars) = &self.nodes[declaration] else {
+                return Err("expected declaration".into());
+            };
+            self.exports
+                .extend(vars.iter().map(|(name, _)| (*name, *name)));
+            return Ok(declaration);
+        }
+        let mut names = vec![];
+        if self.take("{")? {
+            while self.token != "}" {
+                let name = self.name()?;
+                let rename = if self.take("as")? { self.name()? } else { name };
+                names.push((name, rename));
+                if !self.take(",")? {
+                    break;
+                }
+            }
+            self.expect("}")?;
+            if kind == "import" {
+                self.expect("from")?
+            }
+        } else if kind == "export" {
+            return Err("missing export list".into());
+        }
+        if kind == "import" {
+            if !self.token.starts_with(['\'', '"']) {
+                return Err("expected module specifier".into());
+            }
+            let specifier = string(self.advance()?)?;
+            self.imports.push(Import { specifier, names });
+        } else {
+            self.exports.extend(names);
+        }
+        if !self.take(";")? && !self.newline && !self.token.is_empty() {
+            return Err("missing semicolon".into());
+        }
+        Ok(self.add(Node::Empty))
     }
     fn statement(&mut self) -> Result<Id> {
         self.nested(|p| p.statement_inner())
@@ -372,6 +451,11 @@ impl<'a> Parser<'a> {
             }
             "!" | "-" | "+" | "~" | "typeof" | "void" => Node::Unary(token, self.expr(14)?),
             "++" | "--" => Node::Update(self.expr(14)?, if token == "++" { 1. } else { -1. }, true),
+            "import" if self.module => {
+                self.expect(".")?;
+                self.expect("meta")?;
+                Node::Name("import.meta")
+            }
             "new" => {
                 let mut ctor = self.expr(17)?;
                 while self.take(".")? {
@@ -391,7 +475,13 @@ impl<'a> Parser<'a> {
             | "else" | "throw" | "if" | "for" | "while" => {
                 return Err(format!("unexpected {token}"))
             }
-            _ if token.starts_with(['\'', '"']) => Node::Text(string(token)?),
+            _ if token.starts_with(['\'', '"']) => {
+                let units = super::lexer::string_units(token)?;
+                match String::from_utf16(&units) {
+                    Ok(text) => Node::Text(text),
+                    Err(_) => Node::Units(units),
+                }
+            }
             _ if identifier(token) => Node::Name(token),
             _ => Node::Number(token.parse().map_err(|_| format!("unexpected {token:?}"))?),
         };

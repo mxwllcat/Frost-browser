@@ -1,5 +1,4 @@
 use crate::script_policy::{Mode, ScriptHeaders};
-use boa_engine::{Context, JsResult, JsString, JsValue, NativeFunction, Source};
 use curl::easy::{Easy, List};
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value as V};
@@ -15,8 +14,7 @@ struct Net {
     base: Url,
     http: Easy,
     left: u8,
-    script_bytes: usize,
-    styles: std::rc::Rc<Sheets>,
+
     static_only: bool,
     media: (bool, u32, bool),
     height: i32,
@@ -76,9 +74,6 @@ fn request(path: &str, method: &str, data: &str) -> Option<(u32, String)> {
     .ok()
 }
 // Only internal script loads use this path. Page fetch() cannot change its policy.
-pub(crate) fn script_source(path: &str) -> Result<String, String> {
-    load_script(path, Mode::SameOrigin)
-}
 fn load_script(path: &str, mode: Mode) -> Result<String, String> {
     let (status, code) = download(path, "GET", b"", Resource::Script, mode, &[])?;
     if status != 200 {
@@ -87,13 +82,14 @@ fn load_script(path: &str, mode: Mode) -> Result<String, String> {
     Ok(code)
 }
 
-// A small lookahead queue overlaps transfers with compilation. Only parser
+// A small lookahead queue overlaps transfers with DOM construction. Only parser
 // resources enter this queue. Run scripts in order after the responses arrive.
-type FetchTask = std::thread::JoinHandle<(Result<String, String>, Vec<String>, usize)>;
+type FetchTask = std::thread::JoinHandle<(Result<String, String>, Vec<String>)>;
 thread_local! {
     static LOADER_THREAD:std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 struct Pipeline {
+    width: usize,
     base: Url,
     pending: std::collections::VecDeque<std::io::Result<FetchTask>>,
     waiting: std::collections::VecDeque<(String, Mode, Resource)>,
@@ -109,6 +105,7 @@ impl Pipeline {
             })
         });
         Self {
+            width: parallelism().clamp(2, 8),
             base: base.clone(),
             pending: Default::default(),
             waiting: Default::default(),
@@ -122,7 +119,7 @@ impl Pipeline {
         }
     }
     fn fill(&mut self) {
-        while self.pending.len() < 3 {
+        while self.pending.len() < self.width {
             let Some((path, mode, kind)) = self.waiting.pop_front() else {
                 break;
             };
@@ -149,7 +146,7 @@ impl Pipeline {
                             _ => load_script(&path, mode),
                         };
                         let net = NET.take().unwrap();
-                        (result, net.logs, net.script_bytes)
+                        (result, net.logs)
                     }),
             );
         }
@@ -160,11 +157,10 @@ impl Pipeline {
             .map_err(|e| e.to_string())
             .and_then(|task| task.join().map_err(|_| "Ошибка загрузчика".to_owned()));
         self.fill();
-        let (body, mut logs, count) = outcome?;
+        let (body, mut logs) = outcome?;
         NET.with_borrow_mut(|net| {
             let net = net.as_mut().unwrap();
             net.logs.append(&mut logs);
-            net.script_bytes += count;
         });
         body
     }
@@ -186,8 +182,7 @@ impl Net {
             base,
             http: Easy::new(),
             left: 32,
-            script_bytes: 0,
-            styles: Default::default(),
+
             static_only,
             media: (false, 1060, true),
             height: 600,
@@ -628,7 +623,11 @@ fn transfer(
                 .map_err(|e| e.to_string())?;
             }
             tr.write_function(|chunk| {
-                if limit.is_some_and(|max| chunk.len() > max.saturating_sub(bytes.len())) {
+                if chunk.len()
+                    > limit
+                        .unwrap_or(8 * RESOURCE_LIMIT)
+                        .saturating_sub(bytes.len())
+                {
                     failure = Some("Превышен размер ответа fetch");
                     return Ok(0);
                 }
@@ -717,9 +716,6 @@ fn transfer(
                 mime.split(';').next().unwrap_or_default()
             );
         }
-        if resource == Resource::Script {
-            n.script_bytes += bytes.len();
-        }
         n.logs.push(format!(
             "{method} {}  {status}  {} B",
             url.path(),
@@ -738,195 +734,8 @@ fn transfer(
         Ok((status, bytes, visible))
     })
 }
-fn match_media(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    let Some(query) = args.first().and_then(JsValue::as_string) else {
-        return Ok(false.into());
-    };
-    let text = query.to_std_string_escaped();
-    let result = NET.with_borrow(|net| {
-        net.as_ref().is_some_and(|net| {
-            let (dark, width, motion) = net.media;
-            super::css::media(&text, dark, width, motion)
-        })
-    });
-    Ok(result.into())
-}
-fn cookie(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    let value = args
-        .first()
-        .and_then(|v| v.as_string())
-        .map(|s| s.to_std_string_escaped());
-    let result = NET.with_borrow_mut(|n| {
-        let n = n.as_mut().unwrap();
-        crate::profile::document(&n.base, &mut n.http, value)
-    });
-    Ok(JsString::from(result).into())
-}
-// Bulk UTF-8 conversion avoids building a Boa string one code point at
-// a time. Borrow the backing store only for this synchronous call.
-fn response_text(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    use boa_engine::object::builtins::JsArrayBuffer;
-    let Some(buffer) = args
-        .first()
-        .and_then(JsValue::as_object)
-        .and_then(|o| JsArrayBuffer::from_object(o).ok())
-    else {
-        return Ok(JsValue::undefined());
-    };
-    let Some(bytes) = buffer.data() else {
-        return Ok(JsValue::undefined());
-    };
-    let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
-    Ok(JsString::from(text.as_ref()).into())
-}
-fn native(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    use boa_engine::object::builtins::JsArrayBuffer;
-    let string = |i: usize| args.get(i)?.as_string().map(|s| s.to_std_string_escaped());
-    // A GET may wait for a fresh per-tick allowance. Never defer a POST
-    // beyond its user gesture, or turn a policy denial into a retry.
-    if args.get(5).and_then(JsValue::as_boolean) == Some(true)
-        && string(1).as_deref() == Some("GET")
-        && NET.with_borrow(|n| n.as_ref().is_some_and(|net| net.left == 0))
-    {
-        return Ok(JsValue::null());
-    }
-    let r = (|| {
-        let path = string(0)?;
-        let method = string(1)?;
-        let data = if let Some(text) = string(2) {
-            text.into_bytes()
-        } else {
-            let buffer = JsArrayBuffer::from_object(args.get(2)?.as_object()?).ok()?;
-            let bytes = buffer.data()?;
-            if bytes.len() > 65536 {
-                return None;
-            }
-            bytes.to_vec()
-        };
-        let raw = string(4).unwrap_or_else(|| "[]".into());
-        if raw.len() > 32768 {
-            return None;
-        }
-        let fields: Vec<(String, String)> = serde_json::from_str(&raw).ok()?;
-        let mode = match string(3).as_deref() {
-            Some("cors") => Mode::Anonymous,
-            Some("include") => Mode::Include,
-            _ => Mode::SameOrigin,
-        };
-        transfer(&path, &method, &data, Resource::Fetch, mode, &fields)
-            .inspect_err(|err| {
-                if trace_js() {
-                    let label = path.split(['?', '#']).next().unwrap_or_default();
-                    eprintln!("Glacier request rejected {method:?} {label:?} {err:?}");
-                }
-            })
-            .ok()
-    })();
-    let Some((status, bytes, headers)) = r else {
-        return Ok(JsValue::undefined());
-    };
-    let body = boa_engine::object::builtins::JsUint8Array::from_iter(bytes, ctx)?;
-    let result = boa_engine::object::builtins::JsArray::from_iter(
-        [
-            JsValue::from(status),
-            body.into(),
-            JsString::from(json!(headers).to_string()).into(),
-        ],
-        ctx,
-    );
-    Ok(result.into())
-}
 fn get(path: &str) -> Option<String> {
     request(path, "GET", "").filter(|p| p.0 == 200).map(|p| p.1)
-}
-fn url_api(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    use url::{form_urlencoded, quirks as q};
-    let text = |i: usize| {
-        args.get(i)
-            .and_then(|v| v.as_string())
-            .map(|s| s.to_std_string_escaped())
-    };
-    let Some(input) = text(0) else {
-        return Ok(JsValue::null());
-    };
-    let op = text(1).unwrap_or_default();
-    let value = text(2).unwrap_or_default();
-    if op == "decode" {
-        let pairs = form_urlencoded::parse(input.as_bytes()).collect::<Vec<_>>();
-        return Ok(JsString::from(json!(pairs).to_string()).into());
-    }
-    if op == "encode" {
-        let pairs = serde_json::from_str::<Vec<(String, String)>>(&input).unwrap_or_default();
-        return Ok(JsString::from(
-            form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(pairs)
-                .finish(),
-        )
-        .into());
-    }
-    let parsed = if op == "base" {
-        Url::parse(&value).and_then(|u| u.join(&input))
-    } else {
-        Url::parse(&input)
-    };
-    let Ok(mut u) = parsed else {
-        return Ok(JsValue::null());
-    };
-    match op.as_str() {
-        "protocol" => {
-            let _ = q::set_protocol(&mut u, &value);
-        }
-        "username" => {
-            let _ = q::set_username(&mut u, &value);
-        }
-        "password" => {
-            let _ = q::set_password(&mut u, &value);
-        }
-        "host" => {
-            let _ = q::set_host(&mut u, &value);
-        }
-        "hostname" => {
-            let _ = q::set_hostname(&mut u, &value);
-        }
-        "port" => {
-            let _ = q::set_port(&mut u, &value);
-        }
-        "pathname" => q::set_pathname(&mut u, &value),
-        "hash" => q::set_hash(&mut u, &value),
-        "search" => q::set_search(&mut u, &value),
-        _ => {}
-    }
-    Ok(JsString::from(json!({"href":u.as_str(),"protocol":q::protocol(&u),"origin":q::origin(&u),
-        "host":q::host(&u),"hostname":q::hostname(&u),"port":q::port(&u),"pathname":q::pathname(&u),
-        "username":q::username(&u),"password":q::password(&u),"hash":q::hash(&u),"search":q::search(&u)}).to_string()).into())
-}
-fn absolute_url(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    let path = args
-        .first()
-        .and_then(|v| v.as_string())
-        .map(|s| s.to_std_string_escaped())
-        .unwrap_or_default();
-    let url = NET.with_borrow(|n| n.as_ref()?.base.join(&path).ok());
-    Ok(JsString::from(url.as_ref().map(Url::as_str).unwrap_or(&path)).into())
-}
-fn fragment(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    let html = args
-        .first()
-        .and_then(|a| a.as_string())
-        .map(|s| s.to_std_string_escaped())
-        .unwrap_or_default();
-    let doc = Html::parse_fragment(&html);
-    let mut rows = Vec::new();
-    for n in doc.root_element().children() {
-        if let Some(t) = n.value().as_text() {
-            rows.push((0, "#text", Default::default(), &**t))
-        } else if let Some(comment) = n.value().as_comment() {
-            rows.push((0, "#comment", Default::default(), &**comment))
-        } else if let Some(e) = ElementRef::wrap(n) {
-            tree(e, 0, &mut rows, 0)
-        }
-    }
-    Ok(JsString::from(serde_json::to_string(&rows).unwrap()).into())
 }
 fn script_kind(e: ElementRef<'_>) -> Option<&'static str> {
     let kind = e.attr("type").unwrap_or("").trim().to_ascii_lowercase();
@@ -1000,9 +809,6 @@ impl ExecutionGuard {
         // subsequent promise checkpoint.
         Self(Some(unsafe { libc::alarm(44) }))
     }
-    fn for_jobs() -> Self {
-        Self(Some(unsafe { libc::alarm(35) }))
-    }
     pub fn pause() -> Self {
         // alarm(2) is process-wide. Speculative HTTP must never disarm the
         // script watchdog on the page thread.
@@ -1024,62 +830,9 @@ fn trace_js() -> bool {
     *TRACE.get_or_init(|| std::env::var_os("FROST_TRACE_JS").is_some())
 }
 
-fn eval(c: &mut Context, src: &str) -> Result<String, String> {
-    eval_named(c, src, "frost-runtime.js")
-}
-fn eval_named(c: &mut Context, src: &str, name: &str) -> Result<String, String> {
-    evaluate_task(c, src, name, ExecutionGuard::arm)
-}
-
-fn eval_callback(c: &mut Context, src: &str) -> Result<String, String> {
-    evaluate_task(c, src, "frost-runtime.js", ExecutionGuard::for_callback)
-}
-
-fn evaluate_task(
-    c: &mut Context,
-    src: &str,
-    name: &str,
-    arm: fn() -> ExecutionGuard,
-) -> Result<String, String> {
-    let started = std::time::Instant::now();
-    if trace_js() {
-        if src.starts_with("runTimer(") {
-            eprintln!("Glacier task {src:?}");
-        } else if name != "frost-runtime.js" {
-            eprintln!("Glacier script {name:?} ({} bytes)", src.len());
-        }
-    }
-    let report = |stage, error: boa_engine::JsError, c: &Context| {
-        diagnostics::exception(stage, name, &error, c);
-        error.to_string()
-    };
-    let script = boa_engine::Script::parse(
-        Source::from_bytes(src).with_path(std::path::Path::new(name)),
-        None,
-        c,
-    )
-    .map_err(|e| report("parse", e, c))?;
-    script.codeblock(c).map_err(|e| report("compile", e, c))?;
-    let guard = arm();
-    let v = script.evaluate(c).map_err(|e| report("execute", e, c))?;
-    // The global bindings and active closures own their code blocks. Release
-    // the script handle before the promise queue starts allocating more data.
-    drop(script);
-    // Checkpoint the pending promises after the synchronous turn.
-    // Both phases have a watchdog, including a self-rescheduling queue.
-    drop(guard);
-    let _jobs = ExecutionGuard::for_jobs();
-    c.run_jobs().map_err(|e| report("microtasks", e, c))?;
-    if trace_js() && started.elapsed().as_millis() >= 50 {
-        eprintln!("Glacier slow task {name:?} {:?}", started.elapsed());
-    }
-    Ok(v.as_string()
-        .map(|s| s.to_std_string_escaped())
-        .unwrap_or_default())
-}
 type Sheets = std::cell::RefCell<std::collections::HashMap<String, String>>;
 fn load_stylesheet(href: &str, css: &Sheets) {
-    if href.is_empty() || css.borrow().contains_key(href) {
+    if href.is_empty() || css.borrow().contains_key(href) || css.borrow().len() >= 128 {
         return;
     }
     if NET.with_borrow(|n| n.as_ref().is_none_or(|net| net.static_only)) {
@@ -1125,96 +878,23 @@ fn sheet_rules(css: &Sheets, sheets: &V) -> String {
     }
     rules
 }
-fn computed(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    let data = args
-        .first()
-        .and_then(|v| v.as_string())
-        .map(|s| s.to_std_string_escaped())
-        .unwrap_or_default();
-    let Ok((mut rows, sheets)) = serde_json::from_str::<(V, V)>(&data) else {
-        return Ok(JsString::from("[]").into());
-    };
-    let Some(path) = rows.as_array() else {
-        return Ok(JsString::from("[]").into());
-    };
-    if args.get(1).is_some_and(|v| v.as_boolean() == Some(true)) {
-        if path.len() > 16000
-            || path
-                .iter()
-                .enumerate()
-                .any(|(i, r)| !r[2].is_object() || r[0].as_u64().is_none_or(|p| p > i as u64))
-        {
-            return Ok(JsString::from("[]").into());
-        }
-        let state = NET.with_borrow(|state| {
-            state
-                .as_ref()
-                .map(|n| (n.styles.clone(), n.media, n.height))
-        });
-        if let Some((styles, (dark, width, motion), height)) = state {
-            super::css::apply_document(
-                &mut rows,
-                &sheet_rules(&styles, &sheets),
-                dark,
-                width,
-                motion,
-                &sheets[0]["root"],
-            );
-            let rows = rows.as_array().unwrap();
-            let rects = crate::layout::rectangles(rows, width.min(8192) as i32, height);
-            let metrics: Vec<_> = rows
-                .iter()
-                .zip(rects)
-                .filter_map(|(r, rect)| {
-                    Some((
-                        r[2]["data-frost"].as_str()?,
-                        r[2]["style"].as_str().unwrap_or(""),
-                        rect,
-                    ))
-                })
-                .collect();
-            return Ok(JsString::from(json!(metrics).to_string()).into());
-        }
-    }
-    if path
-        .iter()
-        .enumerate()
-        .any(|(i, r)| r[0].as_u64() != Some(i as u64) || !r[2].is_object())
-    {
-        return Ok(JsString::from("[]").into());
-    }
-    if let Some((styles, (dark, width, motion))) =
-        NET.with_borrow(|state| state.as_ref().map(|n| (n.styles.clone(), n.media)))
-    {
-        super::css::apply(
-            &mut rows,
-            &sheet_rules(&styles, &sheets),
-            dark,
-            width,
-            motion,
-        );
-    }
-    let values: Vec<_> = rows
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r[2]["style"].as_str().unwrap_or(""))
-        .collect();
-    Ok(JsString::from(json!(values).to_string()).into())
-}
 struct Document {
-    encoded: String,
+    dom: dom::Dom,
     css: Sheets,
     queue: Pipeline,
     styles: Vec<String>,
     scripts: Vec<(String, Script, usize)>,
-    modules: Vec<(Option<String>, Script)>,
-    inline_bytes: usize,
+    modules: modules::Graph,
     catalog: Option<String>,
-    opds: bool,
 }
 
-fn prepare(url: &Url, src: String, static_only: bool, mut queue: Pipeline) -> Document {
+fn prepare(
+    url: &Url,
+    src: String,
+    static_only: bool,
+    enabled: bool,
+    mut queue: Pipeline,
+) -> Document {
     let doc = Html::parse_document(&src);
     drop(src);
     let mut rows = vec![];
@@ -1223,7 +903,7 @@ fn prepare(url: &Url, src: String, static_only: bool, mut queue: Pipeline) -> Do
     let mut styles = vec![];
     let mut scripts = vec![];
     let mut modules = vec![];
-    let mut inline_bytes = 0;
+
     let mut script_count = 0;
     let mut script_index = 0;
 
@@ -1250,7 +930,7 @@ fn prepare(url: &Url, src: String, static_only: bool, mut queue: Pipeline) -> Do
                     && n.attr("disabled").is_none() =>
             {
                 if let Some(href) = n.attr("href") {
-                    if !href.is_empty() && !css.get_mut().contains_key(href) {
+                    if !href.is_empty() && styles.len() < 128 && !css.get_mut().contains_key(href) {
                         css.get_mut().insert(href.into(), String::new());
                         styles.push(href.to_owned());
                         queue.waiting.push_back((
@@ -1268,7 +948,12 @@ fn prepare(url: &Url, src: String, static_only: bool, mut queue: Pipeline) -> Do
             {
                 catalog = n.attr("href").map(str::to_owned)
             }
-            "script" if !opds && script_kind(n).is_some() => {
+            "script"
+                if enabled
+                    && !opds
+                    && script_kind(n).is_some()
+                    && scripts.len() + modules.len() < 256 =>
+            {
                 script_count += 1;
                 let label = n
                     .attr("src")
@@ -1289,7 +974,7 @@ fn prepare(url: &Url, src: String, static_only: bool, mut queue: Pipeline) -> Do
                     ),
                     None => {
                         let text: String = n.text().collect();
-                        inline_bytes += text.len();
+
                         Script::Inline(text)
                     }
                 };
@@ -1306,287 +991,22 @@ fn prepare(url: &Url, src: String, static_only: bool, mut queue: Pipeline) -> Do
             _ => {}
         }
     }
-    let encoded = serde_json::to_string(&rows).unwrap();
+    for (_, script, _) in &scripts {
+        queue.enqueue(script)
+    }
+
+    // Queue module roots now so transfers can overlap classic scripts and CSS.
+    let modules = modules::Graph::enqueue_roots(url, modules, &mut queue);
+    queue.fill();
+    let dom = dom::Dom::new(url, &rows);
     Document {
-        encoded,
+        dom,
         css,
         queue,
         styles,
         scripts,
         modules,
-        inline_bytes,
         catalog,
-        opds,
-    }
-}
-
-fn initialize(
-    url: &Url,
-    src: String,
-    c: &mut Context,
-    static_only: bool,
-    early: bool,
-) -> (std::rc::Rc<Sheets>, Vec<String>) {
-    let started = std::time::Instant::now();
-    let queue = Pipeline::new(url);
-    let mut logs = vec![];
-    // Only owned data crosses threads. Boa and page callbacks stay on this thread.
-    let bootstrap = |c: &mut Context| {
-        eval(c, include_str!("dom.js")).unwrap();
-        eval(c, include_str!("graphics.js")).unwrap();
-        eval(c, include_str!("media.js")).unwrap();
-    };
-    let Document {
-        encoded,
-        mut css,
-        mut queue,
-        styles,
-        mut scripts,
-        modules,
-        inline_bytes,
-        catalog,
-        opds,
-    } = if src.len() >= 128 * 1024
-        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
-    {
-        // Keep ownership recoverable if this host cannot create a thread.
-        let mut input = Some((src, queue));
-        let mut parse = || {
-            let (src, queue) = input.take().unwrap();
-            prepare(url, src, static_only, queue)
-        };
-        let document = std::thread::scope(|scope| {
-            let task = std::thread::Builder::new()
-                .name("glacier-html".into())
-                .spawn_scoped(scope, &mut parse)
-                .ok()?;
-            bootstrap(c);
-            Some(task.join().unwrap())
-        });
-        document.unwrap_or_else(|| {
-            let doc = parse();
-            bootstrap(c);
-            doc
-        })
-    } else {
-        let doc = prepare(url, src, static_only, queue);
-        bootstrap(c);
-        doc
-    };
-    let script_count = scripts.len() + modules.len();
-    if let Some(feed) = catalog.as_deref().and_then(get) {
-        let mut items = vec![];
-        for item in feed.split("<entry>").skip(1).take(100) {
-            let d = Html::parse_document(item);
-            let title = d
-                .select(&Selector::parse("title").unwrap())
-                .next()
-                .map(|t| t.text().collect::<String>());
-            let link = d
-                .select(&Selector::parse("link[type='text/html']").unwrap())
-                .next()
-                .and_then(|e| e.attr("href"));
-            if let (Some(t), Some(u)) = (title, link) {
-                items.push((t, u.to_owned()))
-            }
-        }
-        if !items.is_empty() {
-            scripts.clear();
-            css.get_mut().clear();
-            scripts.push(("frost-opds.js".to_owned(),Script::Inline(format!("document.body.replaceChildren();for(const [title,url] of {}){{let p=document.createElement('p'),a=document.createElement('a');a.textContent=title;a.href=url;p.append(a);document.body.append(p)}}",json!(items))),0));
-            logs.push(format!("OPDS · {} книг", items.len()))
-        }
-    }
-    for (_, script, _) in &scripts {
-        queue.enqueue(script)
-    }
-    for (_, script) in &modules {
-        queue.enqueue(script)
-    }
-    queue.fill();
-    let css = std::rc::Rc::new(css);
-    NET.with_borrow_mut(|n| n.as_mut().unwrap().styles = css.clone());
-    let loc = json!({
-        "href":url.as_str(),"origin":url.origin().ascii_serialization(),
-        "protocol":format!("{}:",url.scheme()),"hostname":url.host_str().unwrap_or(""),
-        "host":&url[url::Position::BeforeHost..url::Position::AfterPort],
-        "port":url.port().map(|p|p.to_string()).unwrap_or_default(),
-        "pathname":url.path(),"search":&url[url::Position::AfterPath..url::Position::AfterQuery],
-        "hash":&url[url::Position::AfterQuery..]
-    });
-    // Send JSON as a value, avoiding a second escaped copy and JS source parsing.
-    c.register_global_property(
-        boa_engine::js_string!("__initialRows"),
-        JsString::from(encoded.as_str()),
-        boa_engine::property::Attribute::all(),
-    )
-    .unwrap();
-    drop(encoded);
-    eval(
-        c,
-        &format!("init(JSON.parse(__initialRows),{loc});delete globalThis.__initialRows"),
-    )
-    .unwrap();
-    for path in styles {
-        match queue.take() {
-            Ok(text) => {
-                css.borrow_mut().insert(path, text);
-            }
-            Err(error) => logs.push(format!(
-                "CSS · {} · {error}",
-                path.split(['?', '#']).next().unwrap_or_default()
-            )),
-        }
-    }
-    let loader = c
-        .downcast_module_loader::<crate::modules::Loader>()
-        .unwrap();
-
-    loader.base.replace(Some(url.clone()));
-    let total = scripts.len() + modules.len();
-    // Only the GUI accepts a preliminary frame. A worker launched by a test
-    // or a command line client keeps the original one-response protocol.
-    if early && total > 0 {
-        if let Ok(data) = eval(
-            c,
-            "JSON.stringify([document.title,paintRows(),[],1,null,collectSheets()])",
-        ) {
-            if let Ok(mut frame) = serde_json::from_str::<V>(&data) {
-                let rows = frame[1].as_array().unwrap();
-                if rows.len() < 6000
-                    && rows.iter().any(|r| {
-                        r[1] == "img"
-                            || r[1] == "video"
-                            || (r[1] == "#text"
-                                && r[3].as_str().is_some_and(|t| !t.trim().is_empty()))
-                    })
-                {
-                    let sheets = frame.as_array_mut().unwrap().pop().unwrap();
-                    let rules = sheet_rules(&css, &sheets);
-                    let (dark, width, motion) = NET.with_borrow(|net| net.as_ref().unwrap().media);
-                    crate::css::apply_document(
-                        &mut frame[1],
-                        &rules,
-                        dark,
-                        width,
-                        motion,
-                        &sheets[0]["root"],
-                    );
-                    let message = frame.to_string();
-                    if message.len() < 4 * 1024 * 1024 {
-                        println!("@preview {message}");
-                    }
-                }
-            }
-        }
-    }
-    let mut completed = 0;
-    // Consume pending transfers in document order.
-    for (label, source, index) in scripts {
-        let s = match source.load(&mut queue) {
-            Ok(s) => s,
-            Err(e) => {
-                logs.push(format!("{label} · {e}"));
-                continue;
-            }
-        };
-        let _ = eval(
-            c,
-            &format!("document.currentScript=initialScripts[{index}-1]??null"),
-        );
-        if let Err(err) = eval_named(c, &s, &label) {
-            logs.push(format!("{label} · {err}"))
-        } else {
-            completed += 1
-        }
-        let size = s.len();
-        drop(s);
-        reclaim_compiler_memory(size);
-    }
-    let _ = eval(c, "document.currentScript=null");
-    let before_modules = NET.with_borrow(|n| n.as_ref().unwrap().script_bytes);
-    for (name, source) in modules {
-        match source
-            .load(&mut queue)
-            .and_then(|code| crate::modules::evaluate(c, name.as_deref(), &code))
-        {
-            Ok(()) => completed += 1,
-            Err(e) => logs.push(format!(
-                "Module · {} · {e}",
-                name.as_deref().unwrap_or(url.as_str())
-            )),
-        }
-    }
-    let transferred = NET.with_borrow(|n| n.as_ref().unwrap().script_bytes);
-    reclaim_compiler_memory(transferred - before_modules);
-    let bytes = inline_bytes + transferred;
-    if !opds && script_count > 0 {
-        logs.push(format!(
-            "JS · завершено {completed} из {total}, загружено {bytes} байт · подготовка документа с сетью {} мс",
-            started.elapsed().as_millis()
-        ));
-    }
-    if let Err(e)=eval(c,"document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded'));document.readyState='complete';winEvents.dispatchEvent(new Event('load'))"){logs.push(e)}
-    (css, logs)
-}
-// Dispatch one external classic script per turn. Never hold NET across JS callbacks.
-fn dynamic_script(c: &mut Context, logs: &mut Vec<String>) {
-    let Ok(request) = eval(c, "takeExternalScript()") else {
-        return;
-    };
-    let Ok((path, crossorigin)) = serde_json::from_str::<(String, Option<String>)>(&request) else {
-        return;
-    };
-    let mode = Mode::classic(crossorigin.as_deref(), false);
-    let muted = NET.with_borrow(|net| {
-        net.as_ref().is_some_and(|n| {
-            mode == Mode::Classic
-                && n.base
-                    .join(&path)
-                    .is_ok_and(|url| url.origin() != n.base.origin())
-        })
-    });
-    let label = Url::parse(&path)
-        .map(|u| u.path().chars().take(512).collect::<String>())
-        .unwrap_or_default();
-    // A fetched classic script fires load even if evaluation throws.
-    // Reporting execution errors as network failures triggers destructive retries.
-    let event = match load_script(&path, mode) {
-        Ok(code) => {
-            let result = eval(c, "document.currentScript=externalScript")
-                .and_then(|_| eval_named(c, &code, &label));
-            let size = code.len();
-            drop(code);
-            reclaim_compiler_memory(size);
-            if let Err(e) = result {
-                logs.push(format!("script · {label} · {e}"));
-                let (message, file) = if muted {
-                    (json!("Script error."), json!(""))
-                } else {
-                    (json!(e), json!(label))
-                };
-                let _ = eval(c, &format!("document.currentScript=null;EventTarget.prototype.dispatchEvent.call(window,new ErrorEvent('error',{{message:{message},filename:{file},cancelable:true}}))"));
-            }
-            "load"
-        }
-        Err(e) => {
-            logs.push(format!("script · {label} · {e}"));
-            "error"
-        }
-    };
-    if let Err(e)=eval(c,&format!("document.currentScript=null;externalScript.dispatchEvent(new Event('{event}'));externalScript=null")){logs.push(e)}
-}
-
-// Reclaim temporary AST allocations after large bundles only. Small scripts
-// reuse the allocator's free lists without triggering a full GC for each file.
-fn reclaim_compiler_memory(size: usize) {
-    if size < 1024 * 1024 {
-        return;
-    }
-    boa_engine::gc::force_collect();
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        libc::malloc_trim(0);
     }
 }
 fn limit(resource: libc::__rlimit_resource_t, value: u64) {
@@ -1598,94 +1018,6 @@ fn limit(resource: libc::__rlimit_resource_t, value: u64) {
                 rlim_max: value,
             },
         );
-    }
-}
-mod diagnostics;
-
-// A promise may gain a catch handler later in the same microtask checkpoint.
-
-// Hold only the still-unhandled promises until the next document snapshot.
-#[derive(Default)]
-struct Rejections(RefCell<std::collections::HashSet<boa_engine::JsObject>>);
-impl boa_engine::context::HostHooks for Rejections {
-    fn call_job_callback(
-        &self,
-        job: &boa_engine::job::JobCallback,
-        this: &JsValue,
-        args: &[JsValue],
-        c: &mut Context,
-    ) -> JsResult<JsValue> {
-        // A preinstalled catch handler can prevent rejection tracking.
-        // Observe the callback result without attaching another reaction.
-        let result = job.callback().call(this, args, c);
-        if let Err(error) = &result {
-            diagnostics::exception("job", "callback", error, c);
-        }
-        result
-    }
-
-    fn promise_rejection_tracker(
-        &self,
-        promise: &boa_engine::JsObject<boa_engine::builtins::promise::Promise>,
-        operation: boa_engine::builtins::promise::OperationType,
-        c: &mut Context,
-    ) {
-        use boa_engine::builtins::promise::OperationType;
-        let object = promise.clone().upcast();
-        match operation {
-            OperationType::Reject => {
-                diagnostics::rejected(&object, c);
-                self.0.borrow_mut().insert(object);
-            }
-            OperationType::Handle => {
-                self.0.borrow_mut().remove(&object);
-            }
-        }
-    }
-}
-impl Rejections {
-    fn report(&self, c: &mut Context, logs: &mut Vec<String>) {
-        use boa_engine::{builtins::promise::PromiseState, object::builtins::JsPromise};
-        let pending = std::mem::take(&mut *self.0.borrow_mut());
-        if pending.is_empty() {
-            return;
-        }
-        let _guard = ExecutionGuard::arm();
-        for object in pending {
-            let Ok(p) = JsPromise::from_object(object) else {
-                continue;
-            };
-            let PromiseState::Rejected(reason) = p.state() else {
-                continue;
-            };
-            let dispatch = c
-                .global_object()
-                .get(boa_engine::js_string!("__reportRejection"), c)
-                .ok()
-                .and_then(|v| v.as_callable());
-            if let Some(dispatch) = dispatch {
-                let sent = dispatch.call(&JsValue::undefined(), &[p.into(), reason.clone()], c);
-                if matches!(sent,Ok(v) if v.as_boolean()==Some(false)) {
-                    continue;
-                }
-            }
-            let msg = reason
-                .to_string(c)
-                .map(|s| s.to_std_string_escaped())
-                .unwrap_or_default();
-            let stack = reason
-                .as_object()
-                .and_then(|o| o.get(boa_engine::js_string!("stack"), c).ok())
-                .and_then(|v| v.as_string())
-                .map(|s| s.to_std_string_escaped())
-                .unwrap_or_default();
-            logs.push(
-                format!("Unhandled promise rejection · {msg}\n{stack}")
-                    .chars()
-                    .take(4096)
-                    .collect(),
-            );
-        }
     }
 }
 fn write_snapshot(snapshot: &V) -> io::Result<()> {
@@ -1706,6 +1038,12 @@ fn network_available() -> bool {
     }
 }
 
+mod dom;
+mod modules;
+use glacier_js::Vm;
+fn parallelism() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
 pub fn worker() {
     limit(libc::RLIMIT_CORE, 0);
     // Loader threads are short-lived. Bound their spare arenas and return
@@ -1715,288 +1053,279 @@ pub fn worker() {
         libc::mallopt(libc::M_ARENA_MAX, 2);
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
     }
-    diagnostics::init();
-    let rejections = std::rc::Rc::new(Rejections::default());
-    let mut c = Context::builder()
-        .host_hooks(rejections.clone())
-        .module_loader(std::rc::Rc::new(crate::modules::Loader::default()))
-        .build()
-        .unwrap();
 
-    diagnostics::install(&mut c);
-    // Nested component construction and synchronous custom-element reactions
-    // can exceed Boa's default of 512 frames. Keep the operand stack and time bounds.
-    c.runtime_limits_mut().set_recursion_limit(1536);
-    // Boa counts operand and register slots across active frames. A shallow
-    // chain of compiled functions can exceed 128K slots. Cap the backing
-    // values in bytes regardless of the platform's JsValue representation.
-    const VM_VALUE_BYTES: usize = 2 * 1024 * 1024;
-    c.runtime_limits_mut()
-        .set_stack_size_limit(VM_VALUE_BYTES / std::mem::size_of::<JsValue>());
-    // A normal JS object cannot express Annex B's special typeof, equality
-    // and truthiness rules for the legacy Document.all collection.
-    c.register_global_builtin_callable(
-        JsString::from("__newHTMLAll"),
-        0,
-        NativeFunction::from_fn_ptr(|_, _, _| {
-            Ok(boa_engine::JsObject::from_proto_and_data(
-                None,
-                boa_engine::builtins::is_html_dda::IsHTMLDDA,
-            )
-            .into())
-        }),
-    )
-    .unwrap();
-    c.register_global_builtin_callable(
-        JsString::from("__matchMedia"),
-        1,
-        NativeFunction::from_fn_ptr(match_media),
-    )
-    .unwrap();
-    c.register_global_builtin_callable(
-        JsString::from("__computed"),
-        1,
-        NativeFunction::from_fn_ptr(computed),
-    )
-    .unwrap();
-    c.register_global_builtin_callable(
-        JsString::from("__url"),
-        3,
-        NativeFunction::from_fn_ptr(url_api),
-    )
-    .unwrap();
-    c.register_global_builtin_callable(
-        JsString::from("__absoluteURL"),
-        1,
-        NativeFunction::from_fn_ptr(absolute_url),
-    )
-    .unwrap();
-    c.register_global_builtin_callable(
-        JsString::from("__fragment"),
-        1,
-        NativeFunction::from_fn_ptr(fragment),
-    )
-    .unwrap();
-    c.register_global_builtin_callable(
-        JsString::from("__responseText"),
-        1,
-        NativeFunction::from_fn_ptr(response_text),
-    )
-    .unwrap();
-    c.register_global_builtin_callable(
-        JsString::from("__request"),
-        3,
-        NativeFunction::from_fn_ptr(native),
-    )
-    .unwrap();
-    c.register_global_builtin_callable(
-        JsString::from("__cookie"),
-        1,
-        NativeFunction::from_fn_ptr(cookie),
-    )
-    .unwrap();
-    c.register_global_builtin_callable(
-        JsString::from("__media"),
-        7,
-        NativeFunction::from_fn_ptr(crate::mse::command),
-    )
-    .unwrap();
-    let mut css = std::rc::Rc::new(Sheets::default());
-    let mut dark = false;
-    let mut motion = true;
-    let mut viewport = 1060;
-    let mut socket = crate::ws::Socket::default();
-
-    let mut gui = false;
-    let mut previous = String::new();
-    let mut previous_title = String::new();
-    let mut previous_css = String::new();
-    let mut stream = crate::stream::Stream::default();
-    for line in io::stdin().lock().lines().map_while(Result::ok) {
-        let mut cmd: V = serde_json::from_str(&line).unwrap();
-        drop(line);
-        let mut logs = vec![];
-        if let Some(url) = cmd["url"].as_str() {
-            viewport = cmd["viewport"].as_u64().unwrap_or(1060) as u32;
-            let height = cmd["height"].as_i64().unwrap_or(600).clamp(1, 8192) as i32;
-            dark = cmd["dark"].as_bool().unwrap_or(false);
-            motion = cmd["motion"] != false;
-            eval(
-                &mut c,
-                &format!("globalThis.__online={};globalThis.__traceJS={};globalThis.innerWidth={viewport};globalThis.innerHeight={height};globalThis.__motion={motion};globalThis.__dark={dark};globalThis.__navigation={}",network_available(),trace_js(),cmd["timing"]),
-            )
-            .unwrap();
-            let url = Url::parse(url).unwrap();
-            NET.with_borrow_mut(|n| {
-                let capture = (cmd["network"] == true).then_some(2 * 1024 * 1024);
-                let mut net = Net::new(url.clone(), cmd["static"] == true, capture);
-                net.media = (dark, viewport, motion);
-                net.height = height;
-                *n = Some(net);
-            });
-            gui = cmd["early"] == true;
-            let V::String(html) = cmd["html"].take() else {
-                panic!("expected HTML string")
-            };
-            {
-                let static_only = cmd["static"] == true;
-                (css, logs) = initialize(&url, html, &mut c, static_only, cmd["early"] == true);
-                if static_only {
-                    logs.push("Процесс страницы остановлен. Восстановлен HTML без внешних стилей и JavaScript.".into())
-                }
-            }
-        } else {
-            NET.with_borrow_mut(|n| {
-                let n = n.as_mut().unwrap();
-                // A media button/shortcut carries a user gesture even though it
-                // has no form field id. Background timer ticks still have none.
-                let toggle = cmd["toggle"].as_u64().is_some_and(|id| id <= 6);
-                let gesture = cmd["id"].as_u64().is_some_and(|id| id > 0) || toggle;
-                // Promise jobs and timers often fetch the first media segment
-                // before creating the MediaSource. This only changes response
-                // size, never request permissions or credentials.
-                if toggle {
-                    n.media_action = Some(std::time::Instant::now());
-                }
-                n.post = if gesture { 2 } else { 0 };
-                n.left = 12
-            });
-            if cmd["id"] == 0 {
-                dynamic_script(&mut c, &mut logs);
-            }
-            if let Some(track) = cmd["toggle"].as_u64().filter(|v| *v <= 6) {
-                if let Err(e) = eval_callback(&mut c, &format!("toggleMedia({track})")) {
-                    logs.push(e)
-                }
-            }
-            let script = if cmd["id"] == 0 {
-                format!(
-                    "streamEvents({});socketEvents({});drainFetch();dueTimers()",
-                    json!(stream.drain()),
-                    json!(socket.drain())
-                )
-            } else {
-                format!("action({},{})", cmd["id"], cmd["fields"])
-            };
-            match eval(&mut c, &script) {
-                // Each timer is a separate task with its own microtask checkpoint.
-                // Yield to painting between batches, leaving unstarted timers queued.
-                Ok(ids) if cmd["id"] == 0 => {
-                    let start = std::time::Instant::now();
-                    for id in serde_json::from_str::<Vec<u64>>(&ids).unwrap_or_default() {
-                        if let Err(e) = eval_callback(&mut c, &format!("runTimer({id})")) {
-                            logs.push(e);
-                        }
-                        if start.elapsed().as_millis() >= 16 {
-                            break;
-                        }
-                    }
-                }
-                Err(e) => logs.push(e),
-                _ => {}
-            }
-        }
-        let socket_spec:V=eval(&mut c,"JSON.stringify(liveSocket?[liveSocket.serial,liveSocket.url,liveSocket.out.splice(0)]:[])").ok().and_then(|s|serde_json::from_str(&s).ok()).unwrap_or_default();
-        if !NET.with_borrow(|n| socket.update(&n.as_ref().unwrap().base, &socket_spec)) {
-            logs.push("WebSocket: соединение отклонено".into());
-            let _=eval(&mut c,"if(liveSocket)socketEvents([[liveSocket.serial,'error'],[liveSocket.serial,'close']])");
-        }
-        let spec: V = eval(
-            &mut c,
-            "JSON.stringify(liveSource?[liveSource.serial,liveSource.url]:[])",
-        )
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-        if !NET.with_borrow_mut(|n| {
-            let n = n.as_mut().unwrap();
-            stream.update(&spec, &n.base, &mut n.http)
-        }) {
-            logs.push("EventSource: соединение отклонено".into());
-            let _ = eval(
-                &mut c,
-                "if(liveSource){const s=liveSource;s.close();s.dispatchEvent(new Event('error'))}",
-            );
-        }
-        rejections.report(&mut c, &mut logs);
-        // A fatal VM limit can leave even a trivial follow-up call unable
-        // to enter the JS stack. End this document cleanly so the session
-        // can use the existing static recovery path instead of panicking.
-        let Ok(wire) = eval(&mut c, "snapshot()") else {
+    let mut lines = io::stdin()
+        .lock()
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<V>(&line).ok())
+        .peekable();
+    while let Some(mut cmd) = lines.next() {
+        let Some(url) = cmd["url"].as_str().and_then(|u| Url::parse(u).ok()) else {
             break;
         };
-        let Ok([title, rows, messages, delay, navigation, sheets]) =
-            serde_json::from_str::<[&serde_json::value::RawValue; 6]>(&wire)
-        else {
+        let V::String(html) = cmd["html"].take() else {
             break;
         };
-        // Compare unstyled rows directly in the JSON we already receive from Boa.
-        // An idle tick can bypass both the second DOM allocation and selector matching.
-        let same = cmd["id"] == 0
-            && previous == rows.get()
-            && previous_css == sheets.get()
-            && previous_title == title.get()
-            // The UI forwards new console entries independently of layout.
-            && (gui || (messages.get()=="[]" && logs.is_empty() && NET.with_borrow(|n|n.as_ref().unwrap().logs.is_empty())));
-        let parse = |v: &serde_json::value::RawValue| serde_json::from_str::<V>(v.get()).unwrap();
-        let mut snapshot = V::Array(vec![
-            parse(title),
-            if same { V::Null } else { parse(rows) },
-            parse(messages),
-            parse(delay),
-        ]);
-        let navigation = parse(navigation);
-        if !same {
-            previous.clear();
-            previous.push_str(rows.get());
-            previous_title.clear();
-            previous_title.push_str(title.get());
-            previous_css.clear();
-            previous_css.push_str(sheets.get());
+        let dark = cmd["dark"] == true;
+        let width = cmd["viewport"].as_u64().unwrap_or(1060).min(8192) as u32;
+        let height = cmd["height"].as_i64().unwrap_or(600).clamp(1, 8192) as i32;
+        let motion = cmd["motion"] != false;
+        let static_only = cmd["static"] == true;
+        let enabled = !static_only
+            && (cmd["javascript"] == true
+                || std::env::var("FROST_GLACIER_JS").as_deref() == Ok("1"));
+        let mut net = Net::new(
+            url.clone(),
+            static_only,
+            (cmd["network"] == true).then_some(2 * 1024 * 1024),
+        );
+        net.media = (dark, width, motion);
+        net.height = height;
+        NET.set(Some(net));
+        let early = cmd["early"] == true;
+        drop(cmd);
+        if page(&url, html, static_only, enabled, early, &mut lines).is_err() {
+            break;
         }
-        let sheets = if same { V::Null } else { parse(sheets) };
-        drop(wire);
-        // Honor only same-origin HTTP(S) form submissions during user actions.
-        if cmd["id"].as_u64().is_some_and(|id| id > 0) {
-            if let Some(url) = navigation.as_str().and_then(|s| Url::parse(s).ok()) {
-                if matches!(url.scheme(), "http" | "https")
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && NET.with_borrow(|n| {
-                        n.as_ref().is_some_and(|n| n.base.origin() == url.origin())
-                    })
-                {
-                    snapshot.as_array_mut().unwrap().push(json!(url.as_str()));
-                }
-            }
-        }
-        NET.with_borrow_mut(|n| logs.append(&mut n.as_mut().unwrap().logs));
-        snapshot[2]
-            .as_array_mut()
+        NET.take();
+        unsafe { crate::mse::media_dispose() }
+    }
+}
+
+/// Assemble a page from independently fetched resources. The VM owns all
+/// mutations on this thread. Parsers borrow immutable source and return ASTs.
+fn page(
+    url: &Url,
+    src: String,
+    static_only: bool,
+    enabled: bool,
+    early: bool,
+    commands: &mut std::iter::Peekable<impl Iterator<Item = V>>,
+) -> io::Result<()> {
+    let started = std::time::Instant::now();
+    let queue = Pipeline::new(url);
+    let Document {
+        mut dom,
+        css,
+        mut queue,
+        styles,
+        scripts,
+        modules: mut graph,
+        catalog,
+        ..
+    } = prepare(url, src, static_only, enabled, queue);
+    let total = scripts.len() + graph.root_count();
+    let mut logs = vec![];
+    if let Some(feed) = catalog.as_deref().and_then(get) {
+        dom.catalog(&feed)?;
+    }
+    if early && total > 0 {
+        // A preview uses only already available styles; external transfers
+        // continue while the UI presents the first frame.
+        let (mut preview, sheets) = dom.frame();
+        preview[3] = json!(1);
+        let (dark, width, motion) = NET.with_borrow(|n| n.as_ref().unwrap().media);
+        let inline = sheets
+            .as_array()
             .unwrap()
-            .extend(logs.into_iter().map(V::String));
-        if trace_js() {
-            for entry in snapshot[2].as_array().unwrap() {
-                eprintln!("Glacier console {entry}");
-            }
+            .iter()
+            .filter_map(V::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        crate::css::apply_document(
+            &mut preview[1],
+            &inline,
+            dark,
+            width,
+            motion,
+            &sheets[0]["root"],
+        );
+        let text = preview.to_string();
+        if text.len() < 4 * 1024 * 1024
+            && preview[1].as_array().is_some_and(|rows| rows.len() < 6000)
+        {
+            println!("@preview {text}");
         }
-        if !same {
-            let rules = sheet_rules(&css, &sheets);
-            super::css::apply_document(
+        dom.dirty = true;
+    }
+    let css = std::rc::Rc::new(css);
+    dom.css = css.clone();
+    let mut sources = vec![];
+    let mut used = 0usize;
+    for href in styles {
+        match queue.take() {
+            Ok(sheet) => {
+                css.borrow_mut().insert(href, sheet);
+            }
+            Err(e) => logs.push(format!(
+                "CSS · {} · {e}",
+                href.split(['?', '#']).next().unwrap_or_default()
+            )),
+        }
+    }
+    for (name, script, index) in scripts {
+        match script.load(&mut queue) {
+            Ok(src) if used + src.len() <= 8 * 1024 * 1024 => {
+                used += src.len();
+                sources.push((name, src, index));
+            }
+            Ok(_) => logs.push(format!("{name} · Glacier JS: source limit")),
+            Err(e) => logs.push(format!("{name} · {e}")),
+        }
+    }
+    let classics = sources.len();
+    graph.discover(&mut sources, &mut used, &mut queue);
+    drop(queue);
+    // Keep at most eight active parsers and reserve a bounded AST budget for
+    // the whole document, including very dense generated expressions.
+    let lanes = parallelism().min(8).min(sources.len()).max(1);
+    let programs = std::thread::scope(|scope| {
+        let mut jobs = vec![];
+        for slice in sources.chunks(sources.len().div_ceil(lanes).max(1)) {
+            let parse = move || {
+                slice
+                    .iter()
+                    .map(|(_, code, index)| {
+                        let limit = (600_000usize * code.len() / used.max(1) + 256).min(200_000);
+                        if *index == 0 {
+                            glacier_js::parse_module(code, limit)
+                        } else {
+                            glacier_js::parse_limited(code, limit)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let job = std::thread::Builder::new()
+                .name("glacier-parser".into())
+                .stack_size(4 * 1024 * 1024)
+                .spawn_scoped(scope, parse);
+            jobs.push(job.map_or_else(|_| Err(parse()), Ok))
+        }
+        let mut result = vec![];
+        for task in jobs {
+            result.extend(match task {
+                Ok(task) => task.join().unwrap(),
+                Err(local) => local,
+            })
+        }
+        result
+    });
+    let empty = glacier_js::parse("").unwrap();
+    let dynamic = glacier_js::CodeStore::default();
+    let mut vm = Vm::new(&empty, dom);
+    if enabled {
+        vm.dynamic = Some(&dynamic);
+    }
+    let mut completed = 0;
+    for ((label, _, index), program) in sources.iter().zip(&programs).take(classics) {
+        vm.host.current = vm.host.script(*index);
+        let _guard = ExecutionGuard::arm();
+        let result = match program {
+            Ok(code) => vm.script(code).map(|_| ()),
+            Err(e) => Err(e.clone()),
+        };
+        match result {
+            Ok(_) => completed += 1,
+            Err(e) => logs.push(format!(
+                "{label} · Glacier JS · {}",
+                e.chars().take(360).collect::<String>()
+            )),
+        }
+        dispatch(&mut vm);
+    }
+    vm.host.current = glacier_js::Value::Null;
+    vm.host.ready = "interactive";
+    completed += graph.evaluate(&mut vm, &programs, &mut logs);
+    logs.append(&mut vm.host.logs);
+    if total > 0 {
+        logs.push(format!("Glacier JS · завершено {completed} из {total}, {used} байт · подготовка с сетью {} мс · потоков разбора {lanes}",started.elapsed().as_millis()))
+    }
+
+    vm.host.event(1, "DOMContentLoaded", true);
+    dispatch(&mut vm);
+    vm.host.ready = "complete";
+    vm.host.event(0, "load", false);
+    dispatch(&mut vm);
+    let mut first = true;
+    loop {
+        vm.host.network_events();
+        dispatch(&mut vm);
+        let mut frame = if vm.host.dirty || first {
+            let (mut snapshot, styles) = vm.host.frame();
+            let rules = sheet_rules(&css, &styles);
+            let (dark, width, motion) = NET.with_borrow(|n| n.as_ref().unwrap().media);
+            crate::css::apply_document(
                 &mut snapshot[1],
                 &rules,
                 dark,
-                viewport,
+                width,
                 motion,
-                &sheets[0]["root"],
+                &styles[0]["root"],
             );
+            snapshot
+        } else {
+            json!(["", null, [], 0])
+        };
+        let same = frame[1].is_null();
+        if same {
+            frame[0] = json!(vm.host.title())
         }
-        if cmd["network"] == true || cmd.get("id").is_some() {
-            unsafe { crate::mse::media_present() }
+        logs.append(&mut vm.host.logs);
+        NET.with_borrow_mut(|n| logs.append(&mut n.as_mut().unwrap().logs));
+        if trace_js() {
+            for entry in &logs {
+                eprintln!("Glacier console {entry:?}")
+            }
         }
-        if write_snapshot(&snapshot).is_err() {
+        frame[2] = json!(std::mem::take(&mut logs));
+        frame[3] = json!(vm.host.delay());
+        if let Some(url) = vm.host.navigation.take() {
+            frame.as_array_mut().unwrap().push(json!(url))
+        }
+        write_snapshot(&frame)?;
+        drop(frame);
+        first = false;
+        if commands.peek().is_none_or(|cmd| cmd.get("url").is_some()) {
             break;
         }
+        let cmd = commands.next().unwrap();
+        vm.replenish();
+        vm.host.measures = 0;
+        NET.with_borrow_mut(|n| {
+            let n = n.as_mut().unwrap();
+            n.left = 12;
+            n.post = if cmd["id"].as_u64().unwrap_or(0) > 0 {
+                2
+            } else {
+                0
+            };
+        });
+        vm.host.action(&cmd);
+        if cmd["id"] != 0 {
+            vm.host.dirty = true
+        }
+        dispatch(&mut vm);
     }
-    unsafe { crate::mse::media_dispose() }
+    Ok(())
+}
+
+fn dispatch(vm: &mut Vm<'_, dom::Dom>) {
+    let _guard = ExecutionGuard::for_callback();
+    for _ in 0..1024 {
+        let Some(job) = vm.host.jobs.pop_front() else {
+            break;
+        };
+        let result = vm.dispatch(job.callback, job.receiver, job.args);
+        vm.host.complete(job.continuation, result)
+    }
+}
+
+fn media_matches(query: &str) -> bool {
+    NET.with_borrow(|n| {
+        n.as_ref().is_some_and(|n| {
+            let (dark, width, motion) = n.media;
+            crate::css::media(query, dark, width, motion)
+        })
+    })
 }

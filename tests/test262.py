@@ -4,6 +4,7 @@ Use the upstream sta.js for Test262Error. This positive subset does not
 use assert.js helpers. Run classic scripts in sloppy mode only.
 """
 import argparse
+import os
 import re
 import subprocess
 import tempfile
@@ -11,11 +12,29 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ENGINES = [ROOT / "glacier-js/target/release/glacier-js", ROOT / "target/release/examples/boa_js"]
+
+
+def shells():
+    yield ROOT / "glacier-js/target/release/glacier-js"
+    # Optional external reference executable. No reference runtime is linked
+    # or shipped by the browser.
+    if reference := os.getenv("FROST_REFERENCE_JS"):
+        yield Path(reference).resolve()
+
+
+ENGINES = tuple(shells())
 
 
 def cases(root):
-    for group in ("addition", "subtraction", "multiplication", "division", "modulus"):
+    groups = [
+        "addition", "subtraction", "multiplication", "division", "modulus",
+        "unary-minus", "unary-plus", "bitwise-and", "bitwise-or", "bitwise-xor",
+        "bitwise-not", "left-shift", "right-shift", "unsigned-right-shift",
+        "less-than", "greater-than", "less-than-or-equal", "greater-than-or-equal",
+        "equals", "does-not-equals", "strict-equals", "strict-does-not-equals",
+        "logical-not", "logical-and", "logical-or", "typeof", "void", "conditional",
+    ]
+    for group in groups:
         directory = root / "test/language/expressions" / group
         if not directory.is_dir():
             raise SystemExit(f"Missing Test262 directory {directory}")
@@ -39,7 +58,7 @@ if __name__ == "__main__":
         prelude = (args.suite / "harness/sta.js").read_text()
         scripts = []
         for test in tests:
-            path = Path(workdir) / test.name
+            path = Path(workdir) / (test.parent.name + "-" + test.name)
             path.write_text(prelude + "\n" + test.read_text())
             scripts.append(path)
         for engine in ENGINES:

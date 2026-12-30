@@ -1,16 +1,39 @@
 //! Experimental classic-script interpreter. All arena storage belongs to one run.
+mod date;
+mod json;
 mod lexer;
+mod numeric;
 mod parser;
 mod value;
-use parser::{Id, Node, Program};
+use indexmap::IndexMap;
+use parser::{Id, Node};
 use std::collections::HashMap;
-use value::{binary, builtin, Value};
+pub use value::Value;
+use value::{binary, builtin};
 use Value::*;
 pub type Result<T> = std::result::Result<T, String>;
-pub use parser::parse;
+pub use parser::{parse, parse_limited, parse_module, Program};
+/// Host handles are opaque and indexed by the embedding document. Only the
+/// host may create one. Ordinary JS objects cannot forge a DOM reference.
+pub trait Host {
+    fn global(&mut self, _: &str) -> Option<Value> {
+        None
+    }
+    fn get(&mut self, _: u32, _: &str) -> Result<Value> {
+        Ok(Undefined)
+    }
+    fn set(&mut self, _: u32, _: &str, _: Value) -> Result<()> {
+        Err("read-only host property".into())
+    }
+    fn invoke(&mut self, _: Option<u32>, name: &str, _: &[Value]) -> Result<Value> {
+        Err(format!("unsupported host operation {name}"))
+    }
+}
+impl Host for () {}
 
 #[derive(Default)]
 struct Scope<'a> {
+    imports: HashMap<usize, (usize, usize)>,
     parent: Option<usize>,
     // Most JS scopes have only a few bindings. A numeric slot lets
     // compound assignments resolve a variable once, even across a call.
@@ -19,26 +42,70 @@ struct Scope<'a> {
 }
 
 #[derive(Default)]
-struct ObjectData {
-    fields: HashMap<String, Value>,
+struct ObjectData<'a> {
+    script: Option<&'a Program<'a>>,
+    fields: IndexMap<String, Value>,
     closure: Option<(Id, usize)>,
+    date: Option<f64>,
     primitive: Option<Value>,
     length: Option<u32>,
     prototype: Option<usize>,
     error: Option<&'static str>,
 }
 
+#[derive(Clone, Default)]
+pub struct Exports(HashMap<String, (usize, usize)>);
+
 enum Place {
     Binding(usize, usize),
     Field(usize, String),
+    Native(u32, String),
 }
 
 // Index-based references allow cyclic objects and closures to drop with the
 // arena. There is no incremental collector yet. Bound work for the CLI.
-struct Vm<'a> {
+/// Storage for code created during direct eval. Source and AST need
+/// document lifetime because functions can close over evaluated code.
+pub struct CodeStore<'a> {
+    slots: Vec<(
+        std::cell::OnceCell<String>,
+        std::cell::OnceCell<Program<'a>>,
+    )>,
+    bytes: std::cell::Cell<usize>,
+}
+impl Default for CodeStore<'_> {
+    fn default() -> Self {
+        Self {
+            slots: (0..128).map(|_| Default::default()).collect(),
+            bytes: Default::default(),
+        }
+    }
+}
+impl<'a> CodeStore<'a> {
+    fn compile(&'a self, src: String) -> Result<&'a Program<'a>> {
+        if self.bytes.get() + src.len() > 1024 * 1024 {
+            return Err("dynamic source limit".into());
+        }
+        let (source, syntax) = self
+            .slots
+            .iter()
+            .find(|(s, _)| s.get().is_none())
+            .ok_or("dynamic script limit")?;
+        self.bytes.set(self.bytes.get() + src.len());
+        source.set(src).map_err(|_| "source slot busy")?;
+        syntax
+            .set(parse_limited(source.get().unwrap(), 40_000)?)
+            .map_err(|_| "program slot busy")?;
+        Ok(syntax.get().unwrap())
+    }
+}
+
+pub struct Vm<'a, H> {
+    pub dynamic: Option<&'a CodeStore<'a>>,
+    pub host: H,
     program: &'a Program<'a>,
     scopes: Vec<Scope<'a>>,
-    objects: Vec<ObjectData>,
+    objects: Vec<ObjectData<'a>>,
     fuel: usize,
     depth: usize,
     captures: usize,
@@ -47,28 +114,215 @@ struct Vm<'a> {
 }
 
 pub fn execute(program: &Program<'_>) -> Result<String> {
-    let mut vm = Vm {
-        program,
-        scopes: vec![Scope {
-            function: true,
-            ..Default::default()
-        }],
-        objects: vec![],
-        fuel: 20_000_000,
-        depth: 0,
-        captures: 0,
-        returning: None,
-        thrown: None,
-    };
+    let code = CodeStore::default();
+    let mut vm = Vm::new(program, ());
+    vm.dynamic = Some(&code);
     match vm.eval(program.root, 0)? {
         Object(i) if vm.objects[i].closure.is_some() => Ok("[function]".into()),
         Object(_) => Ok("[object]".into()),
         Builtin(_) => Ok("[builtin]".into()),
-        value => value.text(),
+        v => v.text(),
     }
 }
 
-impl<'a> Vm<'a> {
+impl<'a, H: Host> Vm<'a, H> {
+    pub fn new(program: &'a Program<'a>, host: H) -> Self {
+        Self {
+            dynamic: None,
+            program,
+            host,
+            scopes: vec![Scope {
+                function: true,
+                ..Default::default()
+            }],
+            objects: vec![],
+            fuel: 20_000_000,
+            depth: 0,
+            captures: 0,
+            returning: None,
+            thrown: None,
+        }
+    }
+    /// Each classic script shares scope zero. Modules have private scopes.
+    /// Import slots reference the exporting scope for live binding reads.
+    pub fn module(
+        &mut self,
+        program: &'a Program<'a>,
+        url: &str,
+        deps: &[Exports],
+    ) -> Result<Exports> {
+        if deps.len() != program.imports.len() {
+            return Err("missing module dependency".into());
+        }
+        let env = self.scope(0, true);
+        let meta = self.object(ObjectData {
+            fields: IndexMap::from([("url".into(), Text(url.into()))]),
+            ..Default::default()
+        });
+        let scope = &mut self.scopes[env];
+        scope.bindings.push(("import.meta", meta, true));
+        scope.bindings.push(("this", Undefined, true));
+        for (request, module) in program.imports.iter().zip(deps) {
+            for &(name, alias) in &request.names {
+                let &location = module
+                    .0
+                    .get(name)
+                    .ok_or_else(|| format!("missing export {name}"))?;
+                scope.imports.insert(scope.bindings.len(), location);
+                scope.bindings.push((alias, Undefined, true));
+            }
+        }
+        self.program = program;
+        self.thrown = None;
+        self.returning = None;
+        self.eval(program.root, env)?;
+        let mut exports = HashMap::new();
+        for &(name, alias) in &program.exports {
+            let (scope, slot) = self
+                .lookup(env, name)
+                .filter(|(i, _)| *i == env)
+                .ok_or("missing local export")?;
+            let location = self.scopes[scope]
+                .imports
+                .get(&slot)
+                .copied()
+                .unwrap_or((scope, slot));
+            if exports.insert(alias.into(), location).is_some() {
+                return Err("duplicate export".into());
+            }
+        }
+        Ok(Exports(exports))
+    }
+
+    fn binding(&self, scope: usize, slot: usize) -> Value {
+        let (scope, slot) = self.scopes[scope]
+            .imports
+            .get(&slot)
+            .copied()
+            .unwrap_or((scope, slot));
+        self.scopes[scope].bindings[slot].1.clone()
+    }
+    pub fn script(&mut self, program: &'a Program<'a>) -> Result<Value> {
+        self.program = program;
+        self.thrown = None;
+        self.returning = None;
+        self.eval(program.root, 0)
+    }
+    pub fn dispatch(
+        &mut self,
+        function: Value,
+        receiver: Value,
+        args: Vec<Value>,
+    ) -> Result<Value> {
+        self.thrown = None;
+        self.returning = None;
+        self.call(function, args, receiver)
+    }
+    pub fn replenish(&mut self) {
+        self.fuel = 20_000_000;
+    }
+    pub fn field(&self, value: &Value, key: &str) -> Value {
+        match value {
+            Object(i) if *i < self.objects.len() => self.property(*i, key),
+            _ => Undefined,
+        }
+    }
+
+    /// Construct a JS array without synthesizing source or copying the document.
+    fn list_value(&mut self, values: Vec<Value>) -> Value {
+        let mut data = ObjectData {
+            length: Some(values.len() as u32),
+            ..Default::default()
+        };
+        for (i, v) in values.into_iter().enumerate() {
+            data.fields.insert(i.to_string(), v);
+        }
+        self.object(data)
+    }
+
+    fn array_method(&mut self, operation: &str, id: usize, args: Vec<Value>) -> Result<Value> {
+        let length = self.objects[id].length.ok_or("expected array")?;
+        if length > 100_000 {
+            return Err("array operation limit".into());
+        }
+        match operation {
+            "push" => {
+                let len = length
+                    .checked_add(args.len() as u32)
+                    .ok_or("array too long")?;
+                for (offset, item) in args.into_iter().enumerate() {
+                    self.objects[id]
+                        .fields
+                        .insert((length as usize + offset).to_string(), item);
+                }
+                self.objects[id].length = Some(len);
+                Ok(Number(len as f64))
+            }
+            "pop" => {
+                if length == 0 {
+                    return Ok(Undefined);
+                }
+                self.objects[id].length = Some(length - 1);
+                Ok(self.objects[id]
+                    .fields
+                    .shift_remove(&(length - 1).to_string())
+                    .unwrap_or(Undefined))
+            }
+            "join" | "toString" => {
+                let sep =
+                    if operation == "toString" || matches!(args.first(), None | Some(Undefined)) {
+                        ",".to_owned()
+                    } else {
+                        args[0].text()?
+                    };
+                let mut out = String::new();
+                for i in 0..length {
+                    let v = self.property(id, &i.to_string());
+                    let s = if matches!(v, Undefined | Null) {
+                        String::new()
+                    } else {
+                        v.text()?
+                    };
+                    if out.len() + s.len() + sep.len() > 8 * 1024 * 1024 {
+                        return Err("string limit".into());
+                    }
+                    if i > 0 {
+                        out.push_str(&sep)
+                    }
+                    out.push_str(&s);
+                }
+                Ok(Text(out))
+            }
+            "map" | "forEach" | "filter" => {
+                let mut results = vec![];
+                let callback = args.first().ok_or("missing callback")?.clone();
+                for i in 0..length {
+                    let key = i.to_string();
+                    if !self.objects[id].fields.contains_key(&key) {
+                        continue;
+                    }
+                    let value = self.property(id, &key);
+                    let result = self.call(
+                        callback.clone(),
+                        vec![value.clone(), Number(i as f64), Object(id)],
+                        args.get(1).cloned().unwrap_or(Undefined),
+                    )?;
+                    if operation == "map" {
+                        results.push(result)
+                    } else if operation == "filter" && result.truth() {
+                        results.push(value)
+                    }
+                }
+                if operation == "forEach" {
+                    Ok(Undefined)
+                } else {
+                    Ok(self.list_value(results))
+                }
+            }
+            _ => Err(format!("unsupported array method {operation}")),
+        }
+    }
+
     fn scope(&mut self, parent: usize, function: bool) -> usize {
         let id = self.scopes.len();
         self.scopes.push(Scope {
@@ -78,7 +332,7 @@ impl<'a> Vm<'a> {
         });
         id
     }
-    fn object(&mut self, obj: ObjectData) -> Value {
+    fn object(&mut self, obj: ObjectData<'a>) -> Value {
         let id = self.objects.len();
         self.objects.push(obj);
         Object(id)
@@ -100,10 +354,13 @@ impl<'a> Vm<'a> {
                 Ok(Place::Binding(scope, slot))
             }
             Node::Member(base, key) => {
-                let Object(obj) = self.eval(base, env)? else {
-                    return Err("expected object".into());
-                };
-                Ok(Place::Field(obj, self.eval(key, env)?.text()?))
+                let base = self.eval(base, env)?;
+                let key = self.eval(key, env)?.text()?;
+                match base {
+                    Object(i) => Ok(Place::Field(i, key)),
+                    Host(i) => Ok(Place::Native(i, key)),
+                    _ => Err("expected object".into()),
+                }
             }
             _ => Err("invalid assignment".into()),
         }
@@ -121,22 +378,24 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn read(&self, place: &Place) -> Value {
-        match place {
-            Place::Binding(env, name) => self.scopes[*env].bindings[*name].1.clone(),
+    fn read(&mut self, place: &Place) -> Result<Value> {
+        Ok(match place {
+            Place::Native(i, key) => return self.host.get(*i, key),
+            Place::Binding(env, name) => self.binding(*env, *name),
             Place::Field(id, key) => {
                 let obj = &self.objects[*id];
                 if key == "length" {
                     if let Some(len) = obj.length {
-                        return Number(len as f64);
+                        return Ok(Number(len as f64));
                     }
                 }
                 self.property(*id, key)
             }
-        }
+        })
     }
     fn write(&mut self, place: Place, value: Value) -> Result<Value> {
         match place {
+            Place::Native(i, key) => self.host.set(i, &key, value.clone())?,
             Place::Binding(env, name) => {
                 let (_, old, constant) = &mut self.scopes[env].bindings[name];
                 if *constant {
@@ -164,6 +423,66 @@ impl<'a> Vm<'a> {
 
     fn call(&mut self, callee: Value, args: Vec<Value>, receiver: Value) -> Result<Value> {
         if let Builtin(name) = callee {
+            if name == "Date.now" {
+                return Ok(Number(date::now()));
+            }
+            if name == "web:responseJson" {
+                let Host(response) = receiver else {
+                    return Err("invalid response".into());
+                };
+                let body = self.host.invoke(Some(response), "consume", &[])?;
+                let payload = body.text()?;
+                let result = serde_json::from_str(&payload)
+                    .map_err(|e| format!("SyntaxError: {e}"))
+                    .and_then(|v| self.from_json(v, 0));
+                return match result {
+                    Ok(value) => self.host.invoke(None, "resolve", &[value]),
+                    Err(e) => self.host.invoke(None, "reject", &[Text(e)]),
+                };
+            }
+            if name == "JSON.parse" {
+                if args.len() != 1 {
+                    return Err("JSON reviver unsupported".into());
+                }
+                let text = args[0].text()?;
+                let data = serde_json::from_str(&text).map_err(|e| format!("SyntaxError: {e}"))?;
+                return self.from_json(data, 0);
+            }
+            if name == "JSON.stringify" {
+                if args.len() > 1 {
+                    return Err("JSON formatting unsupported".into());
+                }
+                return self.stringify(args.first().unwrap_or(&Undefined));
+            }
+            if name.starts_with("web:") {
+                let target = if let Host(i) = receiver {
+                    Some(i)
+                } else {
+                    None
+                };
+                let result = self.host.invoke(target, &name[4..], &args)?;
+                return Ok(result);
+            }
+        }
+        let Object(id) = callee else {
+            return self.invoke_function(callee, args, receiver);
+        };
+        if id >= self.objects.len() {
+            return Err("unknown function".into());
+        }
+        let script = self.objects[id].script.ok_or("TypeError: not callable")?;
+        let previous = std::mem::replace(&mut self.program, script);
+        let result = self.invoke_function(callee, args, receiver);
+        self.program = previous;
+        result
+    }
+    fn invoke_function(
+        &mut self,
+        callee: Value,
+        args: Vec<Value>,
+        receiver: Value,
+    ) -> Result<Value> {
+        if let Builtin(name) = callee {
             return builtin(name, &args);
         }
         let Object(id) = callee else {
@@ -185,10 +504,11 @@ impl<'a> Vm<'a> {
                 .push((key, args.get(i).cloned().unwrap_or(Undefined), false));
         }
         let before = self.captures;
-        self.eval(*body, env)?;
+        let result = self.eval(*body, env);
         if self.captures == before {
             self.scopes.truncate(env)
         }
+        result?;
         Ok(self.returning.take().unwrap_or(Undefined))
     }
 
@@ -205,17 +525,37 @@ impl<'a> Vm<'a> {
 
     fn default_text(&self, id: usize) -> Result<Value> {
         let obj = &self.objects[id];
+        if let Some(ms) = obj.date {
+            return date::format(ms, false);
+        }
         if let Some(value) = &obj.primitive {
             return Ok(Text(value.text()?));
         }
         if let Some((function, _)) = obj.closure {
-            let Node::Function(_, _, source) = &self.program.nodes[function] else {
+            let program = obj.script.unwrap();
+            let Node::Function(_, _, source) = &program.nodes[function] else {
                 return Err("arrow source unsupported".into());
             };
-            return Ok(Text(self.program.source[source.clone()].into()));
+            return Ok(Text(program.source[source.clone()].into()));
         }
-        if obj.length.is_some() {
-            return Err("array coercion unsupported".into());
+        if let Some(length) = obj.length {
+            if length > 100_000 {
+                return Err("array operation limit".into());
+            }
+            let mut out = String::new();
+            for i in 0..length {
+                if i > 0 {
+                    out.push(',')
+                }
+                let v = self.property(id, &i.to_string());
+                if !matches!(v, Undefined | Null) {
+                    out.push_str(&v.text()?)
+                }
+                if out.len() > 8 * 1024 * 1024 {
+                    return Err("string limit".into());
+                }
+            }
+            return Ok(Text(out));
         }
         Ok(Text("[object Object]".into()))
     }
@@ -225,6 +565,9 @@ impl<'a> Vm<'a> {
         for key in ["valueOf", "toString"] {
             match self.property(id, key) {
                 Undefined if key == "valueOf" => {
+                    if let Some(ms) = self.objects[id].date {
+                        return Ok(Number(ms));
+                    }
                     if let Some(v) = &self.objects[id].primitive {
                         return Ok(v.clone());
                     }
@@ -244,7 +587,7 @@ impl<'a> Vm<'a> {
 
     fn raise(&mut self, kind: &'static str, reason: &str) -> Result<Value> {
         let error = self.object(ObjectData {
-            fields: HashMap::from([
+            fields: IndexMap::from([
                 ("name".into(), Text(kind.into())),
                 ("message".into(), Text(reason.into())),
             ]),
@@ -259,7 +602,7 @@ impl<'a> Vm<'a> {
         let target = match constructor {
             Builtin(name) => {
                 return Ok(Bool(
-                    matches!(object,Object(i) if self.objects[i].error.is_some_and(|kind|kind==name || name=="Error")),
+                    matches!(object,Object(i) if self.objects[i].error.is_some_and(|kind|kind==name || name=="Error") || name=="Date"&&self.objects[i].date.is_some() || name=="Function"&&self.objects[i].closure.is_some()),
                 ))
             }
             Object(i) if self.objects[i].closure.is_some() => self.property(i, "prototype"),
@@ -292,7 +635,19 @@ impl<'a> Vm<'a> {
         {
             return binary(op, a, b);
         }
-        binary(op, self.primitive(a)?, self.primitive(b)?)
+        let primitive = |vm: &mut Self, v: Value| -> Result<Value> {
+            if matches!(op, "+" | "==" | "!=") {
+                if let Object(i) = v {
+                    if let Some(ms) = vm.objects[i].date {
+                        return date::format(ms, false);
+                    }
+                }
+            }
+            vm.primitive(v)
+        };
+        let left = primitive(self, a)?;
+        let right = primitive(self, b)?;
+        binary(op, left, right)
     }
 
     fn run(&mut self, id: Id, env: usize) -> Result<Value> {
@@ -301,11 +656,15 @@ impl<'a> Vm<'a> {
         Ok(match node {
             N::Number(v) => Number(*v),
             N::Bool(b) => Bool(*b),
+            N::Units(s) => Units(s.clone()),
             N::Text(s) => Text(s.clone()),
             N::Null => Null,
             N::Name(name) => {
                 if let Some((scope, slot)) = self.lookup(env, name) {
-                    return Ok(self.scopes[scope].bindings[slot].1.clone());
+                    return Ok(self.binding(scope, slot));
+                }
+                if let Some(value) = self.host.global(name) {
+                    return Ok(value);
                 }
                 match *name {
                     "undefined" => Undefined,
@@ -314,11 +673,16 @@ impl<'a> Vm<'a> {
                     "Error" => Builtin("Error"),
                     "ReferenceError" => Builtin("ReferenceError"),
                     "TypeError" => Builtin("TypeError"),
+                    "Function" if self.dynamic.is_some() => Builtin("Function"),
+                    "Date" => Builtin("Date"),
                     "Object" => Builtin("Object"),
+                    "eval" if self.dynamic.is_some() => Builtin("eval"),
                     "Number" => Builtin("Number"),
                     "String" => Builtin("String"),
                     "Boolean" => Builtin("Boolean"),
+                    "JSON" => Builtin("JSON"),
                     "Math" => Builtin("Math"),
+                    "Array" => Builtin("Array"),
                     "isNaN" => Builtin("isNaN"),
                     "isFinite" => Builtin("isFinite"),
                     _ => return self.raise("ReferenceError", name),
@@ -326,13 +690,14 @@ impl<'a> Vm<'a> {
             }
             N::Function(..) | N::Arrow(..) => {
                 self.captures += 1;
-                let mut fields = HashMap::new();
+                let mut fields = IndexMap::new();
                 if matches!(node, N::Function(..)) {
                     let proto = self.object(Default::default());
                     fields.insert("prototype".into(), proto);
                 }
                 self.object(ObjectData {
                     fields,
+                    script: Some(self.program),
                     closure: Some((id, env)),
                     ..Default::default()
                 })
@@ -344,11 +709,98 @@ impl<'a> Vm<'a> {
                     let key = self.eval(key, env)?.text()?;
                     let func = match receiver {
                         Object(i)
+                            if self.objects[i].length.is_some()
+                                && matches!(self.property(i, &key), Undefined)
+                                && matches!(
+                                    key.as_str(),
+                                    "map"
+                                        | "forEach"
+                                        | "filter"
+                                        | "join"
+                                        | "push"
+                                        | "pop"
+                                        | "toString"
+                                ) =>
+                        {
+                            let values = args
+                                .iter()
+                                .map(|&id| self.eval(id, env))
+                                .collect::<Result<_>>()?;
+                            return self.array_method(&key, i, values);
+                        }
+                        Text(ref text) => {
+                            let values = args
+                                .iter()
+                                .map(|&id| self.eval(id, env))
+                                .collect::<Result<Vec<_>>>()?;
+                            let arg = values.first().unwrap_or(&Undefined);
+                            return Ok(match key.as_str() {
+                                "toUpperCase" => Text(text.to_uppercase()),
+                                "toLowerCase" => Text(text.to_lowercase()),
+                                "trim" => Text(text.trim().to_owned()),
+                                "includes" => Bool(text.contains(&arg.text()?)),
+                                "startsWith" => Bool(text.starts_with(&arg.text()?)),
+                                "endsWith" => Bool(text.ends_with(&arg.text()?)),
+                                "split" => {
+                                    let parts = match arg {
+                                        Undefined => vec![text.clone()],
+                                        Text(s) if s.is_empty() => text
+                                            .chars()
+                                            .take(100001)
+                                            .map(|c| c.to_string())
+                                            .collect(),
+                                        _ => text
+                                            .split(&arg.text()?)
+                                            .take(100001)
+                                            .map(String::from)
+                                            .collect(),
+                                    };
+                                    if parts.len() > 100000 {
+                                        return Err("array limit".into());
+                                    }
+                                    self.list_value(parts.into_iter().map(Text).collect())
+                                }
+                                _ => return Err(format!("unsupported String.{key}")),
+                            });
+                        }
+                        Object(i)
                             if key == "toString" && matches!(self.property(i, &key), Undefined) =>
                         {
                             Builtin("toString")
                         }
-                        Object(i) => self.read(&Place::Field(i, key)),
+                        Object(i)
+                            if self.objects[i].date.is_some()
+                                && self.property(i, &key) == Undefined =>
+                        {
+                            let t = self.objects[i].date.unwrap();
+                            let values = args
+                                .iter()
+                                .map(|&id| self.eval(id, env))
+                                .collect::<Result<Vec<_>>>()?;
+                            return match key.as_str() {
+                                "getTime" | "valueOf" => Ok(Number(t)),
+                                "toISOString" => date::format(t, true),
+                                "toString" => date::format(t, false),
+                                "setTime" => {
+                                    let ms =
+                                        date::clip(values.first().unwrap_or(&Undefined).number()?);
+                                    self.objects[i].date = Some(ms);
+                                    Ok(Number(ms))
+                                }
+                                _ => Err(format!("unsupported date method {key}")),
+                            };
+                        }
+                        Object(i) => self.read(&Place::Field(i, key))?,
+                        Host(i) => self.host.get(i, &key)?,
+                        Builtin("JSON") => match key.as_str() {
+                            "parse" => Builtin("JSON.parse"),
+                            "stringify" => Builtin("JSON.stringify"),
+                            _ => Undefined,
+                        },
+                        Builtin("new:MediaSource") if key == "isTypeSupported" => {
+                            Builtin("web:supports")
+                        }
+                        Builtin("Date") if key == "now" => Builtin("Date.now"),
                         Builtin("Math") => match key.as_str() {
                             "floor" => Builtin("floor"),
                             "ceil" => Builtin("ceil"),
@@ -368,8 +820,79 @@ impl<'a> Vm<'a> {
                     .iter()
                     .map(|&arg| self.eval(arg, env))
                     .collect::<Result<_>>()?;
+                if function == Builtin("Function") {
+                    let mut parts = values.iter().map(Value::text).collect::<Result<Vec<_>>>()?;
+                    let body = parts.pop().unwrap_or_default();
+                    let params = parts.join(",");
+                    // Parse both halves independently before concatenation. A
+                    // comment or delimiter cannot cross the parameter boundary.
+                    let store = self.dynamic.ok_or("dynamic code disabled")?;
+                    let header = store.compile(format!("(function({params}\n){{}})"))?;
+                    let N::Block(header_items) = &header.nodes[header.root] else {
+                        unreachable!()
+                    };
+                    if header_items.len() != 1
+                        || !matches!(header.nodes[header_items[0]], N::Function(..))
+                    {
+                        return Err("bad parameters".into());
+                    }
+                    let function =
+                        store.compile(format!("(function({params}\n){{\n{body}\n}})"))?;
+                    let N::Block(items) = &function.nodes[function.root] else {
+                        unreachable!()
+                    };
+                    if items.len() != 1 || !matches!(function.nodes[items[0]], N::Function(..)) {
+                        return Err("invalid function body".into());
+                    }
+                    let old = std::mem::replace(&mut self.program, function);
+                    let result = self.eval(items[0], 0);
+                    self.program = old;
+                    return result;
+                }
+                if function == Builtin("Date") {
+                    if !matches!(node, N::Construct(..)) {
+                        return date::format(date::now(), false);
+                    }
+                    let ms = match values.as_slice() {
+                        [] => date::now(),
+                        [Object(i)] if self.objects[*i].date.is_some() => {
+                            self.objects[*i].date.unwrap()
+                        }
+                        [v] => match self.primitive(v.clone())? {
+                            Text(_) => return Err("string date parsing unsupported".into()),
+                            n => date::clip(n.number()?),
+                        },
+                        _ => return Err("multi-argument Date unsupported".into()),
+                    };
+                    return Ok(self.object(ObjectData {
+                        date: Some(ms),
+                        ..Default::default()
+                    }));
+                }
+                if matches!(function, Builtin("eval")) && matches!(node, N::Call(..)) {
+                    let input = values.first().cloned().unwrap_or(Undefined);
+                    let Text(src) = input else { return Ok(input) };
+                    let code = self.dynamic.ok_or("dynamic code disabled")?.compile(src)?;
+                    let scope = if matches!(self.program.nodes[*callee], N::Name("eval")) {
+                        env
+                    } else {
+                        0
+                    };
+                    let previous = std::mem::replace(&mut self.program, code);
+                    let result = self.eval(code.root, scope);
+                    self.program = previous;
+                    return result;
+                }
                 if let (Builtin("toString"), Object(i)) = (&function, &receiver) {
                     return self.default_text(*i);
+                }
+                if let Builtin(name) = function {
+                    if let Some(operation) = name.strip_prefix("new:") {
+                        if !matches!(node, N::Construct(..)) {
+                            return self.raise("TypeError", "constructor requires new");
+                        }
+                        return self.host.invoke(None, operation, &values);
+                    }
                 }
                 if let Builtin(name @ ("TypeError" | "ReferenceError" | "Error")) = function {
                     let message = if let Some(v) = values.first() {
@@ -378,13 +901,29 @@ impl<'a> Vm<'a> {
                         String::new()
                     };
                     return Ok(self.object(ObjectData {
-                        fields: HashMap::from([
+                        fields: IndexMap::from([
                             ("name".into(), Text(name.into())),
                             ("message".into(), Text(message)),
                         ]),
                         error: Some(name),
                         ..Default::default()
                     }));
+                }
+                if function == Builtin("Array") {
+                    if let [Number(size)] = values.as_slice() {
+                        if !size.is_finite()
+                            || *size < 0.
+                            || *size > u32::MAX as f64
+                            || size.fract() != 0.
+                        {
+                            return self.raise("TypeError", "bad array length");
+                        }
+                        return Ok(self.object(ObjectData {
+                            length: Some(*size as u32),
+                            ..Default::default()
+                        }));
+                    }
+                    return Ok(self.list_value(values));
                 }
                 if function == Builtin("Object") {
                     return match values.first() {
@@ -408,10 +947,9 @@ impl<'a> Vm<'a> {
                         return Err("not a constructor".into());
                     }
                     if let Object(i) = function {
-                        if self.objects[i]
-                            .closure
-                            .is_some_and(|(id, _)| matches!(self.program.nodes[id], N::Arrow(..)))
-                        {
+                        if self.objects[i].closure.is_some_and(|(id, _)| {
+                            matches!(self.objects[i].script.unwrap().nodes[id], N::Arrow(..))
+                        }) {
                             return Err("arrow is not a constructor".into());
                         }
                     }
@@ -440,7 +978,18 @@ impl<'a> Vm<'a> {
                 let obj = self.eval(*base, env)?;
                 let key = self.eval(*key, env)?.text()?;
                 match obj {
-                    Object(i) => self.read(&Place::Field(i, key)),
+                    Object(i) => self.read(&Place::Field(i, key))?,
+                    Host(i) => self.host.get(i, &key)?,
+                    Units(v) if key == "length" => Number(v.len() as f64),
+                    Units(v) => {
+                        key.parse::<usize>()
+                            .ok()
+                            .and_then(|i| v.get(i))
+                            .map_or(Undefined, |&u| {
+                                char::from_u32(u as u32)
+                                    .map_or(Units(vec![u]), |c| Text(c.to_string()))
+                            })
+                    }
                     Text(s) if key == "length" => Number(s.encode_utf16().count() as f64),
                     Text(s) => match key
                         .parse::<usize>()
@@ -448,9 +997,7 @@ impl<'a> Vm<'a> {
                         .and_then(|i| s.encode_utf16().nth(i))
                     {
                         None => Undefined,
-                        Some(unit) => {
-                            Text(String::from_utf16(&[unit]).map_err(|_| "lone surrogate")?)
-                        }
+                        Some(unit) => String::from_utf16(&[unit]).map_or(Units(vec![unit]), Text),
                     },
                     Builtin("Number") => Number(match key.as_str() {
                         "NaN" => f64::NAN,
@@ -497,7 +1044,7 @@ impl<'a> Vm<'a> {
                 let val = if *op == "=" {
                     self.eval(*rhs, env)?
                 } else {
-                    let old = self.read(&place);
+                    let old = self.read(&place)?;
                     let right = self.eval(*rhs, env)?;
                     self.operate(&op[..1], old, right)?
                 };
@@ -505,7 +1052,7 @@ impl<'a> Vm<'a> {
             }
             N::Update(target, change, prefix) => {
                 let place = self.place(*target, env)?;
-                let old = self.read(&place).number()?;
+                let old = self.read(&place)?.number()?;
                 let new = self.write(place, Number(old + change))?;
                 if *prefix {
                     new
@@ -515,6 +1062,30 @@ impl<'a> Vm<'a> {
             }
             N::Binary(op, left, right) => {
                 let a = self.eval(*left, env)?;
+                // Skip generic coercion and object checks for arithmetic on
+                // two primitive numbers. Evaluate operands exactly once.
+                if let Number(x) = a {
+                    if !matches!(*op, "&&" | "||") {
+                        let b = self.eval(*right, env)?;
+                        if let Number(y) = b {
+                            return Ok(match *op {
+                                "+" => Number(x + y),
+                                "-" => Number(x - y),
+                                "*" => Number(x * y),
+                                "/" => Number(x / y),
+                                "%" => Number(x % y),
+                                "<" => Bool(x < y),
+                                ">" => Bool(x > y),
+                                "<=" => Bool(x <= y),
+                                ">=" => Bool(x >= y),
+                                "===" | "==" => Bool(x == y),
+                                "!==" | "!=" => Bool(x != y),
+                                _ => binary(op, a, b)?,
+                            });
+                        }
+                        return self.operate(op, a, b);
+                    }
+                }
                 match *op {
                     "&&" if !a.truth() => a,
                     "||" if a.truth() => a,
@@ -537,6 +1108,11 @@ impl<'a> Vm<'a> {
                     }
                     x => x?,
                 };
+                let v = if matches!(*op, "+" | "-" | "~") {
+                    self.primitive(v)?
+                } else {
+                    v
+                };
                 match *op {
                     "!" => Bool(!v.truth()),
                     "+" => Number(v.number()?),
@@ -548,7 +1124,7 @@ impl<'a> Vm<'a> {
                             Undefined => "undefined",
                             Number(_) => "number",
                             Bool(_) => "boolean",
-                            Text(_) => "string",
+                            Text(_) | Units(_) => "string",
                             Builtin(_) => "function",
                             Object(i) if self.objects[i].closure.is_some() => "function",
                             _ => "object",
@@ -581,6 +1157,14 @@ impl<'a> Vm<'a> {
                 if let Some(i) = init {
                     self.eval(*i, scope)?;
                 }
+                if let Some(test) = test {
+                    if self.numeric_loop(scope, *test, *body, *next)? {
+                        if self.captures == captured {
+                            self.scopes.truncate(scope)
+                        }
+                        return Ok(Undefined);
+                    }
+                }
                 let per_iteration =
                     init.is_some_and(|i| matches!(self.program.nodes[i], N::Declare("let", _)));
                 loop {
@@ -603,6 +1187,9 @@ impl<'a> Vm<'a> {
                     if let Some(n) = next {
                         self.eval(*n, scope)?;
                     }
+                }
+                if self.captures == captured && scope + 1 == self.scopes.len() {
+                    self.scopes.truncate(scope)
                 }
                 Undefined
             }

@@ -9,7 +9,7 @@ strip=true
 [dependencies]
 cssparser = "0.35"
 taffy = { version = "0.9", default-features = false, features = ["std","taffy_tree","flexbox","grid","block_layout"] }
-boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
+glacier-js = { path = "glacier-js" }
 scraper = { version = "0.24", default-features = false }
 serde_json = { version = "1", features = ["raw_value"] }
 libc = "0.2"
@@ -19,22 +19,5 @@ curl = "0.4"
 [profile.release.package."*"]
 opt-level = 1
 
-# Parsing and running bundles dominate page startup. Keep cheap builds for
-# peripheral dependencies and optimize the JS hot path in release builds.
-[profile.release.package.boa_engine]
-opt-level = 3
-
-[profile.release.package.boa_parser]
-opt-level = 3
-
-[profile.release.package.boa_gc]
-opt-level = 3
-
-[profile.release.package.boa_ast]
-opt-level = 3
-
-[profile.release.package.boa_interner]
-opt-level = 3
-
-[profile.release.package.boa_string]
+[profile.release.package.glacier-js]
 opt-level = 3

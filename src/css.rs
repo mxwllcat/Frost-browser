@@ -11,6 +11,7 @@ fn valid(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_:".contains(&c))
 }
+#[cfg(test)]
 pub fn apply(tree: &mut Value, css: &str, dark: bool, viewport: u32, motion: bool) {
     apply_document(tree, css, dark, viewport, motion, &Value::Null)
 }

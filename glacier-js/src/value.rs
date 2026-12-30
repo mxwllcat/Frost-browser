@@ -7,7 +7,9 @@ pub enum Value {
     Bool(bool),
     Number(f64),
     Text(String),
+    Units(Vec<u16>),
     Object(usize),
+    Host(u32),
     Builtin(&'static str),
 }
 use Value::*;
@@ -18,6 +20,7 @@ impl Value {
             Undefined | Null => false,
             Bool(b) => *b,
             Number(n) => *n != 0. && !n.is_nan(),
+            Units(v) => !v.is_empty(),
             Text(s) => !s.is_empty(),
             _ => true,
         }
@@ -28,8 +31,42 @@ impl Value {
             Null => 0.,
             Bool(b) => u8::from(*b) as f64,
             Number(n) => *n,
+            Units(_) => f64::NAN,
             Text(s) if s.trim().is_empty() => 0.,
-            Text(s) => s.trim().parse().unwrap_or(f64::NAN),
+            Text(s) => {
+                let t = s.trim();
+                match t {
+                    "Infinity" | "+Infinity" => f64::INFINITY,
+                    "-Infinity" => f64::NEG_INFINITY,
+                    _ if ["0x", "0X", "0b", "0B", "0o", "0O"]
+                        .iter()
+                        .any(|prefix| t.starts_with(prefix)) =>
+                    {
+                        let base = match t.as_bytes()[1].to_ascii_lowercase() {
+                            b'x' => 16,
+                            b'o' => 8,
+                            _ => 2,
+                        };
+                        if t.len() == 2 {
+                            f64::NAN
+                        } else {
+                            t[2..]
+                                .chars()
+                                .try_fold(0f64, |sum, c| {
+                                    Some(sum * base as f64 + c.to_digit(base)? as f64)
+                                })
+                                .unwrap_or(f64::NAN)
+                        }
+                    }
+                    _ if t
+                        .bytes()
+                        .any(|c| c.is_ascii_alphabetic() && !matches!(c, b'e' | b'E')) =>
+                    {
+                        f64::NAN
+                    }
+                    _ => t.parse().unwrap_or(f64::NAN),
+                }
+            }
             _ => return Err("object coercion unsupported".into()),
         })
     }
@@ -54,6 +91,7 @@ impl Value {
                 }
             }
             Number(n) => n.to_string(),
+            Units(v) => String::from_utf16_lossy(v),
             Text(s) => s.clone(),
             _ => return Err("object coercion unsupported".into()),
         })
@@ -66,6 +104,32 @@ fn uint(n: f64) -> u32 {
 
 pub fn binary(op: &str, a: Value, b: Value) -> Result<Value> {
     use Value::*;
+    if matches!(a, Units(_)) || matches!(b, Units(_)) {
+        let units = |v: &Value| match v {
+            Units(v) => Ok(v.clone()),
+            other => other.text().map(|t| t.encode_utf16().collect::<Vec<_>>()),
+        };
+        if op == "+" {
+            let mut x = units(&a)?;
+            let y = units(&b)?;
+            if x.len() + y.len() > 4 * 1024 * 1024 {
+                return Err("string limit".into());
+            }
+            x.extend(y);
+            return Ok(String::from_utf16(&x).map_or(Units(x), Text));
+        }
+        if matches!(op, "<" | ">" | "<=" | ">=")
+            && matches!((&a, &b), (Units(_) | Text(_), Units(_) | Text(_)))
+        {
+            let (x, y) = (units(&a)?, units(&b)?);
+            return Ok(Bool(match op {
+                "<" => x < y,
+                ">" => x > y,
+                "<=" => x <= y,
+                _ => x >= y,
+            }));
+        }
+    }
     match op {
         "===" | "!==" => return Ok(Bool((a == b) == (op == "==="))),
         "==" | "!=" => {

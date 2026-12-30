@@ -105,14 +105,18 @@ impl<'a> Lexer<'a> {
 }
 
 pub fn string(token: &str) -> Result<String> {
-    let mut chars = token[1..token.len() - 1].chars();
-    let mut out = String::new();
+    String::from_utf16(&string_units(token)?).map_err(|_| "invalid UTF-16 in key".into())
+}
+
+pub fn string_units(token: &str) -> Result<Vec<u16>> {
+    let mut chars = token[1..token.len() - 1].chars().peekable();
+    let mut units = Vec::new();
     while let Some(c) = chars.next() {
         if c != '\\' {
-            out.push(c);
+            units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
             continue;
         }
-        out.push(match chars.next().ok_or("missing escape")? {
+        let decoded = match chars.next().ok_or("missing escape")? {
             'n' => '\n',
             'r' => '\r',
             't' => '\t',
@@ -120,20 +124,44 @@ pub fn string(token: &str) -> Result<String> {
             'f' => '\x0c',
             'b' => '\x08',
             '0' => '\0',
-            escape @ ('u' | 'x') => {
-                let mut value = 0;
-                for _ in 0..if escape == 'u' { 4 } else { 2 } {
-                    value = value * 16
-                        + chars
-                            .next()
-                            .and_then(|v| v.to_digit(16))
-                            .ok_or("bad escape")?;
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                continue;
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => continue,
+            esc @ ('u' | 'x') => {
+                let mut n = 0;
+                if esc == 'u' && chars.next_if_eq(&'{').is_some() {
+                    let mut digits = 0;
+                    while let Some(c) = chars.next_if(|v| *v != '}') {
+                        n = n * 16 + c.to_digit(16).ok_or("invalid Unicode escape")?;
+                        if n > 0x10ffff {
+                            return Err("invalid Unicode code point".into());
+                        }
+                        digits += 1
+                    }
+                    if digits == 0 || chars.next() != Some('}') {
+                        return Err("invalid Unicode escape".into());
+                    }
+                } else {
+                    for _ in 0..if esc == 'u' { 4 } else { 2 } {
+                        n = n * 16
+                            + chars
+                                .next()
+                                .and_then(|v| v.to_digit(16))
+                                .ok_or("invalid escape")?;
+                    }
                 }
-                char::from_u32(value).ok_or("unsupported surrogate")?
+                if n <= 0xffff {
+                    units.push(n as u16);
+                    continue;
+                }
+                char::from_u32(n).ok_or("invalid Unicode code point")?
             }
             c if c.is_ascii_digit() => return Err("legacy escape".into()),
             c => c,
-        })
+        };
+        units.extend_from_slice(decoded.encode_utf16(&mut [0; 2]));
     }
-    Ok(out)
+    Ok(units)
 }
