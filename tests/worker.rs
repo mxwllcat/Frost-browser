@@ -1404,6 +1404,103 @@ fn legacy_all_is_falsy_but_distinct_from_missing_properties() {
 }
 
 #[test]
+fn js_diagnostics_distinguish_parse_execution_and_job_failures() {
+    let html = r#"<script>let broken=;</script>
+        <script>MissingGlobalAPI()</script>
+        <script>queueMicrotask(()=>{throw new RangeError("hidden")})</script>"#;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_frost"))
+        .arg("--worker")
+        .env("FROST_TRACE_ERRORS", "1")
+        .env_remove("FROST_TRACE_JS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"url":"https://demo.invalid/","html":html})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let trace = String::from_utf8_lossy(&output.stderr);
+    assert!(trace.contains("parse inline-1.js SyntaxError"), "{trace}");
+    assert!(
+        trace.contains("execute inline-2.js ReferenceError MissingGlobalAPI"),
+        "{trace}"
+    );
+    assert!(trace.contains("microtask RangeError"), "{trace}");
+    assert!(!trace.contains("hidden"));
+}
+
+#[test]
+fn js_diagnostics_are_opt_in_bounded_and_do_not_invoke_rejection_getters() {
+    let html = r#"<script>
+    let touched=0;
+    const err=new Error("never print request body");
+    Object.defineProperty(err, "message",{get(){ touched++;throw Error("getter invoked") }});
+    Promise.reject(err).catch(()=>{});
+    Promise.resolve().then(()=>MissingJobAPI()).catch(()=>{});
+    Promise.reject("private value").catch(()=>{});
+    window.addEventListener("probe",()=>MissingListenerAPI());
+    window.dispatchEvent(new Event("probe"));
+    Promise.reject(new TypeError("private message")).catch(()=>{});
+    for(let i=0;i<130;i++)Promise.resolve().then(()=>{throw i}).catch(()=>{});
+    console.log("getters",touched);
+    </script>"#;
+    for enabled in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_frost"));
+        cmd.arg("--worker")
+            .env_remove("FROST_TRACE_JS")
+            .env_remove("FROST_TRACE_ERRORS");
+        if enabled {
+            cmd.env("FROST_TRACE_ERRORS", "1");
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"url":"https://demo.invalid/","html":html})
+        )
+        .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let record: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(record[2]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "getters 0"));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("private") && !err.contains("never print"));
+        assert_eq!(
+            err.lines()
+                .filter(|l| l.starts_with("Glacier JS +"))
+                .count(),
+            if enabled { 96 } else { 0 }
+        );
+        if enabled {
+            assert!(
+                err.contains("listener ReferenceError MissingListenerAPI is not defined"),
+                "{err}"
+            );
+            assert!(
+                err.contains("job callback ReferenceError MissingJobAPI is not defined"),
+                "{err}"
+            );
+            assert!(err.contains("reject TypeError"), "{err}");
+        }
+    }
+}
+
+#[test]
 fn rejection_event_preserves_identity_and_allows_cancellation() {
     let html = r#"<script>
     const err=new Error('caught by page');
@@ -1688,6 +1785,53 @@ fn media_frame_log_does_not_force_a_new_document() {
     assert_eq!(second[2], json!(["timer fired"]));
     drop(input);
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn excessive_operand_stack_is_reported_without_panicking_on_snapshot() {
+    let html = r#"<script>
+    function count(){return arguments.length}
+    const items=new Array(100000);
+    function inner(){return count(...items)}
+    function outer(){return inner(...items)}
+    console.log(outer(...items))
+    </script>"#;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_frost"))
+        .arg("--worker")
+        .env("FROST_TRACE_ERRORS", "1")
+        .env_remove("FROST_TRACE_JS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"url":"https://demo.invalid/","html":html})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let trace = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{trace}");
+    assert!(trace.contains("EngineError VM stack"), "{trace}");
+    assert!(!trace.contains("panicked"));
+}
+
+#[test]
+fn nested_spread_calls_return_normally_after_a_large_allocation() {
+    // All three argument lists coexist on the VM stack. Each individual
+    // call stays below the usual 64K arguments of a large generated call.
+    let html = r#"<script>
+    function count(){return arguments.length}
+    const items=new Array(48000);
+    function inner(){return count(...items)}
+    function outer(){return inner(...items)}
+    console.log(outer(...items))
+    </script><script>console.log('next script')</script>"#;
+    let page = run_document(json!({"url":"https://demo.invalid/","html":html}));
+    assert_eq!(page[2][0], "48000");
+    assert_eq!(page[2][1], "next script");
 }
 
 #[test]

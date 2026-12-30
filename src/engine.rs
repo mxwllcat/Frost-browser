@@ -690,13 +690,21 @@ fn transfer(
         }
         let status = h.response_code().map_err(|e| e.to_string())?;
         if trace_js() && resource == Resource::Fetch && method == "POST" {
-            if !bytes.is_empty() && bytes.len() <= 256 && std::env::var_os("FROST_LOCAL_DIAG").is_some() {
-                eprintln!("short reply metadata {} B {:02x?}",bytes.len(),&bytes[..bytes.len().min(12)]);
-                let labels=bytes.split(|x| !x.is_ascii_alphabetic() && *x!=b'_' && *x!=b' ')
-                  .filter(|v| v.len()>=4 && v.len()<=58)
-                  .filter_map(|v|std::str::from_utf8(v).ok())
-                  .filter(|s|s.contains(' ') || s.contains('_') && s.to_ascii_uppercase()==*s)
-                  .collect::<Vec<_>>();
+            if !bytes.is_empty()
+                && bytes.len() <= 256
+                && std::env::var_os("FROST_LOCAL_DIAG").is_some()
+            {
+                eprintln!(
+                    "short reply metadata {} B {:02x?}",
+                    bytes.len(),
+                    &bytes[..bytes.len().min(12)]
+                );
+                let labels = bytes
+                    .split(|x| !x.is_ascii_alphabetic() && *x != b'_' && *x != b' ')
+                    .filter(|v| v.len() >= 4 && v.len() <= 58)
+                    .filter_map(|v| std::str::from_utf8(v).ok())
+                    .filter(|s| s.contains(' ') || s.contains('_') && s.to_ascii_uppercase() == *s)
+                    .collect::<Vec<_>>();
                 eprintln!("short reply labels {labels:?}");
             }
             let mime = h.content_type().ok().flatten().unwrap_or_default();
@@ -1033,15 +1041,19 @@ fn evaluate_task(
             eprintln!("Glacier script {name:?} ({} bytes)", src.len());
         }
     }
+    let report = |stage, error: boa_engine::JsError, c: &Context| {
+        diagnostics::exception(stage, name, &error, c);
+        error.to_string()
+    };
     let script = boa_engine::Script::parse(
         Source::from_bytes(src).with_path(std::path::Path::new(name)),
         None,
         c,
     )
-    .map_err(|e| e.to_string())?;
-    script.codeblock(c).map_err(|e| e.to_string())?;
+    .map_err(|e| report("parse", e, c))?;
+    script.codeblock(c).map_err(|e| report("compile", e, c))?;
     let guard = arm();
-    let v = script.evaluate(c).map_err(|e| e.to_string())?;
+    let v = script.evaluate(c).map_err(|e| report("execute", e, c))?;
     // The global bindings and active closures own their code blocks. Release
     // the script handle before the promise queue starts allocating more data.
     drop(script);
@@ -1049,7 +1061,7 @@ fn evaluate_task(
     // Both phases have a watchdog, including a self-rescheduling queue.
     drop(guard);
     let _jobs = ExecutionGuard::for_jobs();
-    c.run_jobs().map_err(|e| e.to_string())?;
+    c.run_jobs().map_err(|e| report("microtasks", e, c))?;
     if trace_js() && started.elapsed().as_millis() >= 50 {
         eprintln!("Glacier slow task {name:?} {:?}", started.elapsed());
     }
@@ -1513,21 +1525,41 @@ fn limit(resource: libc::__rlimit_resource_t, value: u64) {
         );
     }
 }
+mod diagnostics;
+
 // A promise may gain a catch handler later in the same microtask checkpoint.
+
 // Hold only the still-unhandled promises until the next document snapshot.
 #[derive(Default)]
 struct Rejections(RefCell<std::collections::HashSet<boa_engine::JsObject>>);
 impl boa_engine::context::HostHooks for Rejections {
+    fn call_job_callback(
+        &self,
+        job: &boa_engine::job::JobCallback,
+        this: &JsValue,
+        args: &[JsValue],
+        c: &mut Context,
+    ) -> JsResult<JsValue> {
+        // A preinstalled catch handler can prevent rejection tracking.
+        // Observe the callback result without attaching another reaction.
+        let result = job.callback().call(this, args, c);
+        if let Err(error) = &result {
+            diagnostics::exception("job", "callback", error, c);
+        }
+        result
+    }
+
     fn promise_rejection_tracker(
         &self,
         promise: &boa_engine::JsObject<boa_engine::builtins::promise::Promise>,
         operation: boa_engine::builtins::promise::OperationType,
-        _: &mut Context,
+        c: &mut Context,
     ) {
         use boa_engine::builtins::promise::OperationType;
         let object = promise.clone().upcast();
         match operation {
             OperationType::Reject => {
+                diagnostics::rejected(&object, c);
                 self.0.borrow_mut().insert(object);
             }
             OperationType::Handle => {
@@ -1601,6 +1633,7 @@ fn network_available() -> bool {
 
 pub fn worker() {
     limit(libc::RLIMIT_CORE, 0);
+    diagnostics::init();
     let rejections = std::rc::Rc::new(Rejections::default());
     let mut c = Context::builder()
         .host_hooks(rejections.clone())
@@ -1608,12 +1641,16 @@ pub fn worker() {
         .build()
         .unwrap();
 
+    diagnostics::install(&mut c);
     // Nested component construction and synchronous custom-element reactions
     // can exceed Boa's default of 512 frames. Keep the operand stack and time bounds.
     c.runtime_limits_mut().set_recursion_limit(1536);
-    // Large generated functions can exhaust Boa's register stack even
-    // with a shallow call chain. Bound VM slots independently of recursion.
-    c.runtime_limits_mut().set_stack_size_limit(128 * 1024);
+    // Boa counts operand and register slots across active frames. A shallow
+    // chain of compiled functions can exceed 128K slots. Cap the backing
+    // values in bytes regardless of the platform's JsValue representation.
+    const VM_VALUE_BYTES: usize = 2 * 1024 * 1024;
+    c.runtime_limits_mut()
+        .set_stack_size_limit(VM_VALUE_BYTES / std::mem::size_of::<JsValue>());
     // A normal JS object cannot express Annex B's special typeof, equality
     // and truthiness rules for the legacy Document.all collection.
     c.register_global_builtin_callable(
@@ -1799,11 +1836,19 @@ pub fn worker() {
             );
         }
         rejections.report(&mut c, &mut logs);
-        let wire = eval(&mut c, "snapshot()").unwrap();
+        // A fatal VM limit can leave even a trivial follow-up call unable
+        // to enter the JS stack. End this document cleanly so the session
+        // can use the existing static recovery path instead of panicking.
+        let Ok(wire) = eval(&mut c, "snapshot()") else {
+            break;
+        };
+        let Ok([title, rows, messages, delay, navigation, sheets]) =
+            serde_json::from_str::<[&serde_json::value::RawValue; 6]>(&wire)
+        else {
+            break;
+        };
         // Compare unstyled rows directly in the JSON we already receive from Boa.
         // An idle tick can bypass both the second DOM allocation and selector matching.
-        let [title, rows, messages, delay, navigation, sheets]: [&serde_json::value::RawValue; 6] =
-            serde_json::from_str(&wire).unwrap();
         let same = cmd["id"] == 0
             && previous == rows.get()
             && previous_css == sheets.get()

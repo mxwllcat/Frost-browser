@@ -17,6 +17,11 @@ function consoleValue(value){
 globalThis.console=Object.fromEntries(['log','info','warn','error','debug'].map(k=>[k,(...args)=>{
  if(logs.length<80)logs.push(args.map(consoleValue).join(' ').slice(0,4096))
 }]));
+const reportFault=globalThis.__traceFault;
+function callbackError(stage,err){
+ reportFault?.(stage,err);
+ console.error(err)
+}
 globalThis.navigator={userAgent:'Frost/0.1'};
 const preferredLanguages=Object.freeze(['ru-RU','ru','en-US','en']);
 Object.defineProperties(navigator,{
@@ -162,7 +167,7 @@ globalThis.setTimeout=(fn,ms,...args)=>schedule(fn,ms,args,false);
 globalThis.setInterval=(fn,ms,...args)=>schedule(fn,ms,args,true);
 globalThis.clearTimeout=globalThis.clearInterval=globalThis.cancelAnimationFrame=id=>{timers.delete(id)};
 globalThis.requestAnimationFrame=fn=>__motion?setTimeout(()=>fn(performance.now()),16):0;
-globalThis.queueMicrotask=fn=>Promise.resolve().then(fn).catch(console.error);
+globalThis.queueMicrotask=fn=>Promise.resolve().then(fn).catch(err=>callbackError(4,err));
 function dueTimers(){
  const now=Date.now();
  return JSON.stringify([...timers].filter(([,t])=>t.due<=now)
@@ -172,7 +177,7 @@ function runTimer(id){
  const t=timers.get(id);
  if(!t)return;
  if(t.period)t.due=Date.now()+t.period;else timers.delete(id);
- try{t.fn.apply(window,t.args)}catch(e){console.error(e)}
+ try{t.fn.apply(window,t.args)}catch(e){callbackError(1,e)}
 }
 function nextDelay(){
  if(externalQueue.length||waitingFetch.length)return 1;
@@ -459,8 +464,8 @@ class Events{
     if(l.once)Events.prototype.removeEventListener.call(node,e.type,l.fn,capture);
     try{
      const r=typeof l.fn==='function'?l.fn.call(node,e):l.fn.handleEvent(e);
-     if(r?.catch)r.catch(console.error)
-    }catch(err){console.error(err)}
+     if(r?.catch)r.catch(err=>callbackError(2,err))
+    }catch(err){callbackError(2,err)}
    }
   };
   try{
@@ -1082,7 +1087,7 @@ function reaction(node,key,...args){
  const def=customState.get(node);
  if(!def||def.failed||!def.ready)return;
  if(key==='attributeChangedCallback'&&!def.observed.has(args[0]))return;
- try{def.ctor.prototype[key]?.apply(node,args)}catch(e){console.error(e)}
+ try{def.ctor.prototype[key]?.apply(node,args)}catch(e){callbackError(3,e)}
 }
 function upgradeElement(node){
  const def=definitions.get(node.tag);
@@ -1095,7 +1100,7 @@ function upgradeElement(node){
   if(__traceJS)traceOwnProperties(node,def);
   if(new def.ctor()!==node||!frame.used)throw TypeError('Invalid custom element constructor');
   customState.set(node,def)
- }catch(e){customState.set(node,{failed:true});console.error(e);return}
+ }catch(e){customState.set(node,{failed:true});callbackError(3,e);return}
  finally{upgradeStack.pop()}
  for(const k of node.getAttributeNames())reaction(node,'attributeChangedCallback',k,null,node.getAttribute(k),null)
 }
