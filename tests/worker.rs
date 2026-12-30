@@ -1975,3 +1975,17 @@ fn page_language_matches_the_default_http_preference() {
     let record = run_document(json!({"url":"https://demo.invalid/","html":html}));
     assert_eq!(record[2][0], "ru-RU ru-RU,ru,en-US,en true");
 }
+
+#[test]
+fn large_document_preserves_script_order_and_borrowed_text() {
+    let html = format!(
+        r#"<title>Large</title><p id="a" data-msg="&quot; &amp;">Привет &lt; &amp;</p>
+        <script>const text = document.getElementById('a').textContent;</script>
+        <!--{}-->
+        <script>console.log(text + document.getElementById('a').dataset.msg);</script>"#,
+        "x".repeat(132 * 1024)
+    );
+    let frame = run_document(json!({"url":"https://test.invalid/","html":html}));
+    assert_eq!(frame[0], "Large");
+    assert_eq!(frame[2][0], "Привет < &\" &");
+}

@@ -29,3 +29,12 @@ opt-level = 3
 
 [profile.release.package.boa_gc]
 opt-level = 3
+
+[profile.release.package.boa_ast]
+opt-level = 3
+
+[profile.release.package.boa_interner]
+opt-level = 3
+
+[profile.release.package.boa_string]
+opt-level = 3

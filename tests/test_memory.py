@@ -27,8 +27,8 @@ class MemoryTest(unittest.TestCase):
                 task.mkdir(parents=True)
                 (task / "children").write_text(children)
                 (root / str(pid) / "smaps_rollup").write_text(
-                    "Pss: 100 kB\nSwapPss: 2 kB\n")
-            self.assertEqual(sample(1, root), (300*1024, 6*1024))
+                    "Rss: 170 kB\nPss: 100 kB\nSwapPss: 2 kB\n")
+            self.assertEqual(sample(1, root), (510*1024, 300*1024, 6*1024))
             with self.assertRaises(FileNotFoundError):
                 sample(4, root)
 

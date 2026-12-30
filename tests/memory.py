@@ -11,7 +11,7 @@ GROWTH = 16 * 1024 * 1024
 
 def sample(pid, proc=Path("/proc")):
     seen, todo = set(), [pid]
-    pss = swap = 0
+    rss = pss = swap = 0
     while todo:
         current = todo.pop()
         if current in seen:
@@ -21,7 +21,8 @@ def sample(pid, proc=Path("/proc")):
         try:
             rows = (root / "smaps_rollup").read_text().splitlines()
             fields = {r.split()[0]: int(r.split()[1]) * 1024 for r in rows
-                      if r.startswith(("Pss:", "SwapPss:"))}
+                      if r.startswith(("Rss:", "Pss:", "SwapPss:"))}
+            rss += fields["Rss:"]
             pss += fields["Pss:"]
             swap += fields["SwapPss:"]
             for task in (root / "task").iterdir():
@@ -34,7 +35,7 @@ def sample(pid, proc=Path("/proc")):
                 raise
     if not pss:
         raise RuntimeError("Empty PSS sample")
-    return pss, swap
+    return rss, pss, swap
 
 
 def check(peak, swap, closed):
@@ -50,26 +51,27 @@ def check(peak, swap, closed):
 
 def monitor(pid, directory):
     start = time.monotonic()
-    peak = swap_peak = 0
+    rss_peak = peak = swap_peak = 0
     closed = []
     with (directory / "memory.csv").open("w", buffering=1) as out:
         log = csv.writer(out)
-        log.writerow(["seconds", "pss_bytes", "swap_pss_bytes", "phase"])
+        log.writerow(["seconds", "rss_bytes", "pss_bytes", "swap_pss_bytes", "phase"])
         while True:
             marker = directory / "phase"
             phase = marker.read_text().strip() if marker.exists() else ""
-            pss, swap = sample(pid)
+            rss, pss, swap = sample(pid)
+            rss_peak = max(rss_peak, rss)
             peak, swap_peak = max(peak, pss), max(swap_peak, swap)
-            log.writerow([round(time.monotonic() - start, 3), pss, swap, phase])
+            log.writerow([round(time.monotonic() - start, 3), rss, pss, swap, phase])
             if phase:
-                print(f"{phase}: PSS {pss}, SwapPss {swap}", flush=True)
+                print(f"{phase}: RSS {rss}, PSS {pss}, SwapPss {swap}", flush=True)
                 if phase == "closed":
                     closed.append(pss)
                 marker.unlink()
                 if phase == "done":
                     break
             time.sleep(.2)
-    print(f"Peak PSS {peak}, peak SwapPss {swap_peak}, final PSS {pss} bytes")
+    print(f"Peak RSS {rss_peak}, peak PSS {peak}, peak SwapPss {swap_peak}, final RSS {rss}, final PSS {pss} bytes")
     check(peak, swap_peak, closed)
 
 

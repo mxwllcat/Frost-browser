@@ -3,7 +3,8 @@ use std::{cell::RefCell, collections::HashMap, fs, time::Instant};
 #[derive(Default)]
 struct Sample {
     ticks: HashMap<(u32, u64), u64>,
-    kib: u64,
+    pss: u64,
+    rss: u64,
 }
 impl Sample {
     fn visit(&mut self, pid: u32) {
@@ -28,16 +29,23 @@ impl Sample {
             return;
         }
         if let Ok(map) = fs::read_to_string(format!("{root}/smaps_rollup")) {
-            self.kib += map
-                .lines()
-                .find_map(|s| {
-                    s.strip_prefix("Pss:")?
-                        .split_whitespace()
-                        .next()?
-                        .parse::<u64>()
-                        .ok()
-                })
-                .unwrap_or_default();
+            for line in map.lines() {
+                let Some((key, rest)) = line.split_once(':') else {
+                    continue;
+                };
+                let counter = match key {
+                    "Rss" => &mut self.rss,
+                    "Pss" => &mut self.pss,
+                    _ => continue,
+                };
+                if let Some(kib) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<u64>().ok())
+                {
+                    *counter += kib;
+                }
+            }
         }
         if let Ok(tasks) = fs::read_dir(format!("{root}/task")) {
             for task in tasks.flatten() {
@@ -52,11 +60,12 @@ impl Sample {
 }
 thread_local! {static PREV:RefCell<Option<(Instant,Sample)>>=const{RefCell::new(None)};}
 #[no_mangle]
-unsafe extern "C" fn measure(ram: *mut f64, cpu: *mut f64) {
+unsafe extern "C" fn measure(ram: *mut f64, rss: *mut f64, cpu: *mut f64) {
     let now = Instant::now();
     let mut cur = Sample::default();
     cur.visit(std::process::id());
-    *ram = cur.kib as f64 / 1024.;
+    *rss = cur.rss as f64 / 1024.;
+    *ram = cur.pss as f64 / 1024.;
     *cpu = 0.;
     PREV.with_borrow_mut(|last| {
         if let Some((time, old)) = last.as_ref() {

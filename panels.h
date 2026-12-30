@@ -1,7 +1,7 @@
-extern void measure(double *, double *);
+extern void measure(double *, double *, double *);
 typedef struct
 {
-    double ram[60], cpu[60];
+    double ram[60], rss[60], cpu[60];
     guint timer;
     int count;
 } Monitor;
@@ -9,8 +9,9 @@ static gboolean sample(gpointer area)
 {
     Monitor *m = g_object_get_data(G_OBJECT(area), "monitor");
     memmove(m->ram, m->ram + 1, 59 * sizeof(double));
+    memmove(m->rss, m->rss + 1, 59 * sizeof(double));
     memmove(m->cpu, m->cpu + 1, 59 * sizeof(double));
-    measure(m->ram + 59, m->cpu + 59);
+    measure(m->ram + 59, m->rss + 59, m->cpu + 59);
     if (m->count < 60)
         m->count++;
     gtk_widget_queue_draw(area);
@@ -32,18 +33,17 @@ static gboolean plot(GtkWidget *w, cairo_t *c, Monitor *m)
         double *values = n ? m->cpu : m->ram;
         double peak = n ? 100 : 64;
         for (int i = 0; i < 60; i++)
-            while (values[i] > peak)
+            while (values[i] > peak || (!n && m->rss[i] > peak))
                 peak *= 2;
         int y = 36 + n * (h + 52);
         cairo_set_source_rgb(c, .08, .19, .32);
         cairo_set_font_size(c, 14);
         char str[160];
-        g_snprintf(str,
-                   sizeof str,
-                   n ? "CPU     %.1f %%        /        шкала %.0f %%"
-                     : "Память (PSS)     %.1f МиБ        /        шкала %.0f МиБ",
-                   values[59],
-                   peak);
+        if (n)
+            g_snprintf(str, sizeof str, "CPU     %.1f %%        /        шкала %.0f %%", values[59], peak);
+        else
+            g_snprintf(str, sizeof str, "PSS %.1f МиБ     RSS %.1f МиБ     /     шкала %.0f МиБ",
+                       values[59], m->rss[59], peak);
         cairo_move_to(c, 20, y - 12);
         cairo_show_text(c, str);
         cairo_rectangle(c, 20, y, width, h);
@@ -64,6 +64,14 @@ static gboolean plot(GtkWidget *w, cairo_t *c, Monitor *m)
             cairo_line_to(c, width + 20, b);
         }
         cairo_stroke(c);
+        if (!n)
+        {
+            cairo_set_source_rgb(c, .78, .35, .08);
+            cairo_set_line_width(c, 1.5);
+            for (int i = 60 - m->count; i < 60; i++)
+                cairo_line_to(c, 20 + i * width / 59., y + h - h * m->rss[i] / peak);
+            cairo_stroke(c);
+        }
         double r = .04, g = n ? .55 : .39, b = n ? .36 : .78;
         for (int i = 60 - m->count; i < 60; i++)
             cairo_line_to(c, 20 + i * width / 59., y + h - h * values[i] / peak);

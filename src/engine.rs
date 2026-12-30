@@ -916,17 +916,17 @@ fn fragment(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue>
         .map(|s| s.to_std_string_escaped())
         .unwrap_or_default();
     let doc = Html::parse_fragment(&html);
-    let mut rows = vec![];
+    let mut rows = Vec::new();
     for n in doc.root_element().children() {
         if let Some(t) = n.value().as_text() {
-            rows.push(json!([0, "#text", {}, &**t]))
+            rows.push((0, "#text", Default::default(), &**t))
         } else if let Some(comment) = n.value().as_comment() {
-            rows.push(json!([0, "#comment", {}, &**comment]))
+            rows.push((0, "#comment", Default::default(), &**comment))
         } else if let Some(e) = ElementRef::wrap(n) {
             tree(e, 0, &mut rows, 0)
         }
     }
-    Ok(JsString::from(V::Array(rows).to_string()).into())
+    Ok(JsString::from(serde_json::to_string(&rows).unwrap()).into())
 }
 fn script_kind(e: ElementRef<'_>) -> Option<&'static str> {
     let kind = e.attr("type").unwrap_or("").trim().to_ascii_lowercase();
@@ -941,7 +941,15 @@ fn script_kind(e: ElementRef<'_>) -> Option<&'static str> {
         _ => None,
     }
 }
-fn tree(e: ElementRef, parent: usize, rows: &mut Vec<V>, depth: usize) {
+// Borrow text and attributes until serialization instead of allocating a
+// serde_json::Value for each field of every node.
+type Row<'a> = (
+    usize,
+    &'a str,
+    std::collections::BTreeMap<&'a str, &'a str>,
+    &'a str,
+);
+fn tree<'a>(e: ElementRef<'a>, parent: usize, rows: &mut Vec<Row<'a>>, depth: usize) {
     if depth > 96 || rows.len() > 16000 {
         return;
     }
@@ -954,7 +962,7 @@ fn tree(e: ElementRef, parent: usize, rows: &mut Vec<V>, depth: usize) {
         .attrs()
         .filter(|(_, v)| v.len() < 4096)
         .collect::<std::collections::BTreeMap<_, _>>();
-    rows.push(json!([parent, tag, attrs, ""]));
+    rows.push((parent, tag, attrs, ""));
     // Preserve script identity and attributes without duplicating large JS sources.
     if tag == "script" && script_kind(e).is_some() {
         return;
@@ -971,9 +979,9 @@ fn tree(e: ElementRef, parent: usize, rows: &mut Vec<V>, depth: usize) {
     };
     for child in children {
         if let Some(t) = child.value().as_text() {
-            rows.push(json!([id, "#text", {}, &**t]))
+            rows.push((id, "#text", Default::default(), &**t))
         } else if let Some(comment) = child.value().as_comment() {
-            rows.push(json!([id, "#comment", {}, &**comment]))
+            rows.push((id, "#comment", Default::default(), &**comment))
         } else if let Some(c) = ElementRef::wrap(child) {
             tree(c, id, rows, depth + 1)
         }
@@ -1194,27 +1202,31 @@ fn computed(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue>
         .collect();
     Ok(JsString::from(json!(values).to_string()).into())
 }
-fn initialize(
-    url: &Url,
-    src: &str,
-    c: &mut Context,
-    static_only: bool,
-    early: bool,
-) -> (std::rc::Rc<Sheets>, Vec<String>) {
-    let doc = Html::parse_document(src);
+struct Document {
+    encoded: String,
+    css: Sheets,
+    queue: Pipeline,
+    styles: Vec<String>,
+    scripts: Vec<(String, Script, usize)>,
+    modules: Vec<(Option<String>, Script)>,
+    inline_bytes: usize,
+    catalog: Option<String>,
+    opds: bool,
+}
+
+fn prepare(url: &Url, src: String, static_only: bool, mut queue: Pipeline) -> Document {
+    let doc = Html::parse_document(&src);
+    drop(src);
     let mut rows = vec![];
     tree(doc.root_element(), 0, &mut rows, 0);
     let mut css = Sheets::default();
-    let mut queue = Pipeline::new(url);
     let mut styles = vec![];
     let mut scripts = vec![];
     let mut modules = vec![];
     let mut inline_bytes = 0;
-    let started = std::time::Instant::now();
     let mut script_count = 0;
     let mut script_index = 0;
 
-    let mut logs = vec![];
     let mut catalog = None;
     let opds = doc
         .select(&Selector::parse("link[type='application/atom+xml'][title*='OPDS']").unwrap())
@@ -1254,7 +1266,7 @@ fn initialize(
                 if n.attr("type") == Some("application/atom+xml")
                     && n.attr("title").unwrap_or("").contains("OPDS") =>
             {
-                catalog = n.attr("href")
+                catalog = n.attr("href").map(str::to_owned)
             }
             "script" if !opds && script_kind(n).is_some() => {
                 script_count += 1;
@@ -1294,7 +1306,75 @@ fn initialize(
             _ => {}
         }
     }
-    if let Some(feed) = catalog.and_then(get) {
+    let encoded = serde_json::to_string(&rows).unwrap();
+    Document {
+        encoded,
+        css,
+        queue,
+        styles,
+        scripts,
+        modules,
+        inline_bytes,
+        catalog,
+        opds,
+    }
+}
+
+fn initialize(
+    url: &Url,
+    src: String,
+    c: &mut Context,
+    static_only: bool,
+    early: bool,
+) -> (std::rc::Rc<Sheets>, Vec<String>) {
+    let started = std::time::Instant::now();
+    let queue = Pipeline::new(url);
+    let mut logs = vec![];
+    // Only owned data crosses threads. Boa and page callbacks stay on this thread.
+    let bootstrap = |c: &mut Context| {
+        eval(c, include_str!("dom.js")).unwrap();
+        eval(c, include_str!("graphics.js")).unwrap();
+        eval(c, include_str!("media.js")).unwrap();
+    };
+    let Document {
+        encoded,
+        mut css,
+        mut queue,
+        styles,
+        mut scripts,
+        modules,
+        inline_bytes,
+        catalog,
+        opds,
+    } = if src.len() >= 128 * 1024
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    {
+        // Keep ownership recoverable if this host cannot create a thread.
+        let mut input = Some((src, queue));
+        let mut parse = || {
+            let (src, queue) = input.take().unwrap();
+            prepare(url, src, static_only, queue)
+        };
+        let document = std::thread::scope(|scope| {
+            let task = std::thread::Builder::new()
+                .name("glacier-html".into())
+                .spawn_scoped(scope, &mut parse)
+                .ok()?;
+            bootstrap(c);
+            Some(task.join().unwrap())
+        });
+        document.unwrap_or_else(|| {
+            let doc = parse();
+            bootstrap(c);
+            doc
+        })
+    } else {
+        let doc = prepare(url, src, static_only, queue);
+        bootstrap(c);
+        doc
+    };
+    let script_count = scripts.len() + modules.len();
+    if let Some(feed) = catalog.as_deref().and_then(get) {
         let mut items = vec![];
         for item in feed.split("<entry>").skip(1).take(100) {
             let d = Html::parse_document(item);
@@ -1317,7 +1397,6 @@ fn initialize(
             logs.push(format!("OPDS · {} книг", items.len()))
         }
     }
-    drop(doc);
     for (_, script, _) in &scripts {
         queue.enqueue(script)
     }
@@ -1335,11 +1414,7 @@ fn initialize(
         "pathname":url.path(),"search":&url[url::Position::AfterPath..url::Position::AfterQuery],
         "hash":&url[url::Position::AfterQuery..]
     });
-    eval(c, include_str!("dom.js")).unwrap();
-    eval(c, include_str!("graphics.js")).unwrap();
-    eval(c, include_str!("media.js")).unwrap();
     // Send JSON as a value, avoiding a second escaped copy and JS source parsing.
-    let encoded = V::Array(rows).to_string();
     c.register_global_property(
         boa_engine::js_string!("__initialRows"),
         JsString::from(encoded.as_str()),
@@ -1633,6 +1708,13 @@ fn network_available() -> bool {
 
 pub fn worker() {
     limit(libc::RLIMIT_CORE, 0);
+    // Loader threads are short-lived. Bound their spare arenas and return
+    // large transient buffers to the OS even after a large page allocation.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
     diagnostics::init();
     let rejections = std::rc::Rc::new(Rejections::default());
     let mut c = Context::builder()
@@ -1753,8 +1835,9 @@ pub fn worker() {
                 *n = Some(net);
             });
             gui = cmd["early"] == true;
-            let source = cmd["html"].take();
-            let html = source.as_str().unwrap();
+            let V::String(html) = cmd["html"].take() else {
+                panic!("expected HTML string")
+            };
             {
                 let static_only = cmd["static"] == true;
                 (css, logs) = initialize(&url, html, &mut c, static_only, cmd["early"] == true);

@@ -1,0 +1,8 @@
+[package]
+name = "glacier-js"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+strip = true
