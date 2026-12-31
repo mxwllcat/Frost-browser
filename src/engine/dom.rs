@@ -12,8 +12,7 @@ const CONSOLE: u32 = 2;
 const LOCATION: u32 = 3;
 const NAVIGATOR: u32 = 4;
 const PERFORMANCE: u32 = 5;
-const PROMISE: u32 = 6;
-const URL_API: u32 = 7;
+
 const STYLE: u32 = 1 << 24;
 const DATA: u32 = 2 << 24;
 const CLASS: u32 = 3 << 24;
@@ -29,6 +28,10 @@ struct Node {
     values: HashMap<String, Js>,
 }
 
+#[path = "binary.rs"]
+mod binary;
+#[path = "requests.rs"]
+mod fetch;
 #[path = "dom_host.rs"]
 mod host;
 #[path = "media.rs"]
@@ -39,12 +42,6 @@ pub struct Job {
     pub callback: Js,
     pub receiver: Js,
     pub args: Vec<Js>,
-    pub continuation: Option<u32>,
-}
-struct Reaction {
-    success: Js,
-    failure: Js,
-    target: u32,
 }
 
 struct Timer {
@@ -57,21 +54,38 @@ struct Timer {
 pub struct Dom {
     media: Vec<TrackGroup>,
     buffers: HashMap<u32, Vec<u8>>,
+    views: HashMap<u32, (u32, std::ops::Range<usize>)>,
+    decoders: HashMap<u32, Vec<u8>>,
+    streams: HashMap<u32, VecDeque<Js>>,
     pub css: std::rc::Rc<super::Sheets>,
     pub measures: u32,
     nodes: Vec<Node>,
     url: Url,
     start: Instant,
-    events: HashMap<(u32, String), Vec<Js>>,
+    events: HashMap<(u32, String), Vec<(Js, bool)>>,
     timers: Vec<Timer>,
     serial: u32,
     pub jobs: VecDeque<Job>,
-    reactions: HashMap<u32, Vec<Reaction>>,
+    pub urgent: VecDeque<Job>,
+    rejections: Vec<u32>,
+    settlements: VecDeque<(u32, bool, Js)>,
+    requests: Vec<(u32, super::FetchJob)>,
+    abort_timers: Vec<(Instant, u32)>,
+    waiting_fetch: VecDeque<(u32, super::FetchRequest)>,
+    request_data: HashMap<u32, super::FetchRequest>,
+    xhr: HashMap<u32, fetch::Xhr>,
+    xhr_steps: VecDeque<(u32, u32, u8)>,
+    ports: HashMap<u32, u32>,
+    messages: VecDeque<(u32, Js)>,
+    observers: HashMap<u32, Vec<((u32, String), Js)>>,
+    linked_signals: HashMap<u32, Vec<u32>>,
     pub logs: Vec<String>,
+    trace_left: usize,
     pub ready: &'static str,
     pub current: Js,
     pub dirty: bool,
     pub navigation: Option<String>,
+    default_action: Option<(u32, u32)>,
     socket: Option<(u32, String)>,
     stream: Option<(u32, String)>,
     outgoing: Vec<V>,
@@ -112,6 +126,9 @@ impl Dom {
         let mut dom = Self {
             media: vec![],
             buffers: Default::default(),
+            views: Default::default(),
+            decoders: Default::default(),
+            streams: Default::default(),
             css: Default::default(),
             measures: 0,
             nodes: (0..8).map(|_| Node::default()).collect(),
@@ -121,12 +138,30 @@ impl Dom {
             timers: vec![],
             serial: 0,
             jobs: VecDeque::new(),
-            reactions: HashMap::new(),
+            urgent: VecDeque::new(),
+            rejections: vec![],
+            settlements: VecDeque::new(),
+            requests: vec![],
+            abort_timers: vec![],
+            waiting_fetch: VecDeque::new(),
+            request_data: HashMap::new(),
+            xhr: HashMap::new(),
+            xhr_steps: VecDeque::new(),
+            ports: HashMap::new(),
+            messages: VecDeque::new(),
+            observers: HashMap::new(),
+            linked_signals: HashMap::new(),
             logs: vec![],
+            trace_left: if std::env::var_os("FROST_TRACE_ERRORS").is_some() {
+                96
+            } else {
+                0
+            },
             ready: "loading",
             current: Null,
             dirty: true,
             navigation: None,
+            default_action: None,
             outgoing: vec![],
             socket: None,
             stream: None,
@@ -143,6 +178,9 @@ impl Dom {
     }
     fn node_mut(&mut self, id: u32) -> &mut Node {
         &mut self.nodes[id as usize]
+    }
+    fn link(&self, id: u32) -> Option<Url> {
+        self.url.join(self.attr(id, "href")?).ok()
     }
     fn attr(&self, id: u32, key: &str) -> Option<&str> {
         self.node(id).attrs.get(key)?.as_str()
@@ -190,6 +228,14 @@ impl Dom {
         self.dirty = true;
     }
     fn append(&mut self, parent: u32, child: u32) -> Result<()> {
+        if self.node(child).tag.starts_with('#')
+            && !matches!(
+                self.node(child).tag.as_str(),
+                "#text" | "#comment" | "#fragment"
+            )
+        {
+            return Err("invalid child node".into());
+        }
         if child <= DOCUMENT || parent == 0 || self.node(parent).tag.starts_with("#text") {
             return Err("HierarchyRequestError".into());
         }
@@ -205,6 +251,30 @@ impl Dom {
         self.node_mut(child).parent = parent;
         self.dirty = true;
         Ok(())
+    }
+    fn rendered_text(&self, id: u32) -> Result<String> {
+        let mut out = String::new();
+        let mut pending = vec![id];
+        while let Some(n) = pending.pop() {
+            let node = self.node(n);
+            if node.attrs.contains_key("hidden")
+                || self.style(n, "display") == "none"
+                || matches!(node.tag.as_str(), "script" | "style" | "template")
+            {
+                continue;
+            }
+            if node.tag == "br" {
+                out.push('\n')
+            }
+            if node.tag == "#text" {
+                out.push_str(&node.data)
+            }
+            if out.len() > 8 * 1024 * 1024 {
+                return Err("innerText limit".into());
+            }
+            pending.extend(node.children.iter().rev())
+        }
+        Ok(out)
     }
     fn text(&self, id: u32) -> Result<String> {
         let mut text = String::new();
@@ -235,6 +305,45 @@ impl Dom {
         Ok(())
     }
     fn matches(&self, id: u32, selector: &str) -> bool {
+        // Match descendant and direct-child combinators from right to left.
+        let selector = selector.trim();
+        if selector.len() > 4096
+            || selector.split_ascii_whitespace().take(17).count() > 16
+            || selector.matches('>').take(17).count() > 16
+        {
+            return false;
+        }
+        let mut bracket = 0;
+        let mut split = None;
+        for (pos, c) in selector.char_indices() {
+            match c {
+                '[' => bracket += 1,
+                ']' => bracket -= 1,
+                '>' | ' ' | '\t' | '\n' if bracket == 0 => split = Some(pos),
+                _ => {}
+            }
+        }
+        if let Some(pos) = split {
+            let last = selector[pos + 1..].trim();
+            let prefix = selector[..pos].trim_end();
+            if !self.matches(id, last) {
+                return false;
+            }
+            let mut up = self.node(id).parent;
+            if let Some(s) = prefix.strip_suffix('>') {
+                return up > DOCUMENT && self.matches(up, s);
+            }
+            if selector.as_bytes()[pos] == b'>' {
+                return up > DOCUMENT && self.matches(up, prefix);
+            }
+            while up > DOCUMENT {
+                if self.matches(up, prefix) {
+                    return true;
+                }
+                up = self.node(up).parent;
+            }
+            return false;
+        }
         let n = self.node(id);
         if n.tag.starts_with('#') {
             return false;
@@ -368,7 +477,7 @@ impl Dom {
             (n.media.0, n.media.1, n.media.2, n.height)
         });
         let rules = super::sheet_rules(&self.css, &sheets);
-        crate::css::apply_document(
+        let root_style = crate::css::apply_with_root(
             &mut tree[1],
             &rules,
             dark,
@@ -379,13 +488,72 @@ impl Dom {
         let rows = tree[1].as_array().unwrap();
         let key = element.to_string();
         let Some(pos) = rows.iter().position(|r| r[2]["data-frost"] == key) else {
+            if element == self.tag("html") {
+                let mut size = 16.;
+                let mut declarations = root_style;
+                if let Some(value) = declarations
+                    .split(';')
+                    .rev()
+                    .find_map(|s| s.trim().strip_prefix("font-size:"))
+                {
+                    size = value
+                        .trim()
+                        .strip_suffix('%')
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .map(|n| n * 0.16)
+                        .or_else(|| crate::layout::px(value.trim(), 16.))
+                        .unwrap_or(16.);
+                }
+                declarations.push_str(&format!(";font-size:{size}px;"));
+                return Ok((declarations, [0., 0., width as f32, height as f32]));
+            }
             return Ok((String::new(), [0.; 4]));
         };
         let rects = crate::layout::rectangles(rows, width.min(8192) as i32, height);
-        Ok((
-            rows[pos][2]["style"].as_str().unwrap_or("").into(),
-            rects[pos],
-        ))
+        let mut text = rows[pos][2]["style"].as_str().unwrap_or("").to_string();
+        let mut ancestors = vec![];
+        let mut cursor = pos;
+        loop {
+            ancestors.push(rows[cursor][2]["style"].as_str().unwrap_or(""));
+            let Some(parent) = rows[cursor][0].as_u64().and_then(|n| n.checked_sub(1)) else {
+                break;
+            };
+            if parent as usize >= cursor {
+                break;
+            }
+            cursor = parent as usize;
+        }
+        let mut size = 16.0f32;
+        ancestors.push(root_style.as_str());
+        let mut color = None;
+        for style in ancestors.into_iter().rev() {
+            for field in style.split(';').rev() {
+                if let Some(value) = field.trim().strip_prefix("color:") {
+                    color = Some(value.trim());
+                    break;
+                }
+            }
+            if let Some(v) = style
+                .split(';')
+                .rev()
+                .find_map(|s| s.trim().strip_prefix("font-size:"))
+            {
+                let v = v.trim();
+                if let Some(percent) = v.strip_suffix('%').and_then(|s| s.parse::<f32>().ok()) {
+                    size *= percent / 100.
+                } else if let Some(em) = v.strip_suffix("em").and_then(|s| s.parse::<f32>().ok()) {
+                    size *= em
+                } else if let Some(px) = crate::layout::px(v, 16.) {
+                    size = px
+                }
+                size = size.clamp(0., 65536.);
+            }
+        }
+        if let Some(c) = color {
+            text.push_str(&format!(";color:{c}"))
+        }
+        text.push_str(&format!(";font-size:{size}px;"));
+        Ok((text, rects[pos]))
     }
     pub fn frame(&mut self) -> (V, V) {
         let mut out = vec![];
@@ -476,22 +644,21 @@ impl Dom {
             .values
             .insert("target".into(), Host(id));
         loop {
-            if let Some(callbacks) = self.events.get(&(parent, name.into())) {
-                for f in callbacks {
+            if let Some(callbacks) = self.events.get_mut(&(parent, name.into())) {
+                for (f, _) in callbacks.iter() {
                     if self.jobs.len() < 1024 {
                         self.jobs.push_back(Job {
-                            continuation: None,
                             callback: f.clone(),
                             receiver: Host(parent),
                             args: vec![Host(event)],
                         })
                     }
                 }
+                callbacks.retain(|(_, once)| !*once);
             }
             if let Some(callback) = self.node(parent).values.get(&format!("on{name}")).cloned() {
                 if self.jobs.len() < 1024 {
                     self.jobs.push_back(Job {
-                        continuation: None,
                         callback,
                         receiver: Host(parent),
                         args: vec![Host(event)],
@@ -504,117 +671,81 @@ impl Dom {
             parent = self.node(parent).parent;
         }
     }
-    fn resolve(&mut self, mut id: u32, mut result: Result<Js>) -> Result<()> {
-        // Iterative propagation also handles long chains without handlers.
-        let mut todo = vec![];
-        loop {
-            if let Ok(Host(other)) = &result {
-                if self.node(*other).tag == "#promise" {
-                    if id == *other {
-                        result = Err("cyclic promise".into())
-                    } else {
-                        self.subscribe(
-                            *other,
-                            Reaction {
-                                success: Undefined,
-                                failure: Undefined,
-                                target: id,
-                            },
-                        )?;
-                        if let Some((next, value)) = todo.pop() {
-                            id = next;
-                            result = value;
-                            continue;
-                        }
-                        break;
-                    }
-                }
-            }
-            let (field, value) = match result {
-                Ok(v) => ("result", v),
-                Err(message) => ("error", Text(message)),
-            };
-            self.node_mut(id).values.insert(field.into(), value.clone());
-            for handler in self.reactions.remove(&id).unwrap_or_default() {
-                let callback = if field == "result" {
-                    handler.success
-                } else {
-                    handler.failure
-                };
-                if matches!(callback, Object(_) | Builtin(_)) {
-                    if self.jobs.len() >= 1024 {
-                        return Err("microtask limit".into());
-                    }
-                    self.jobs.push_back(Job {
-                        callback,
-                        receiver: Undefined,
-                        args: vec![value.clone()],
-                        continuation: Some(handler.target),
-                    });
-                } else if field == "result" {
-                    todo.push((handler.target, Ok(value.clone())))
-                } else {
-                    todo.push((handler.target, Err(value.text()?)))
-                }
-            }
-            let Some((next, value)) = todo.pop() else {
-                break;
-            };
-            id = next;
-            result = value;
-        }
+    fn resolve(&mut self, id: u32, result: Result<Js>) -> Result<()> {
+        self.settlements.push_back((
+            id,
+            result.is_err(),
+            result.unwrap_or_else(|e| Text(format!("TypeError: {e}"))),
+        ));
         Ok(())
     }
-    fn subscribe(&mut self, source: u32, handler: Reaction) -> Result<()> {
-        let settled = self
-            .node(source)
-            .values
-            .get("result")
-            .cloned()
-            .map(Ok)
-            .or_else(|| {
-                self.node(source)
-                    .values
-                    .get("error")
-                    .and_then(|v| v.text().ok())
-                    .map(Err)
-            });
-        if let Some(result) = settled {
-            let callback = if result.is_ok() {
-                handler.success
-            } else {
-                handler.failure
-            };
-            if !matches!(callback, Object(_) | Builtin(_)) {
-                return self.resolve(handler.target, result);
-            }
-            if self.jobs.len() >= 1024 {
-                return Err("microtask limit".into());
-            }
-            self.jobs.push_back(Job {
-                callback,
-                receiver: Undefined,
-                args: vec![result.unwrap_or_else(Text)],
-                continuation: Some(handler.target),
-            });
-        } else {
-            self.reactions.entry(source).or_default().push(handler)
-        }
-        Ok(())
+    fn immediate_event(&mut self, id: u32, name: &str) {
+        let size = self.jobs.len();
+        self.event(id, name, false);
+        self.urgent.extend(self.jobs.drain(size..));
     }
-    pub fn complete(&mut self, next: Option<u32>, result: Result<Js>) {
-        let res = if let Some(id) = next {
-            self.resolve(id, result)
-        } else {
-            result.map(|_| ())
-        };
-        if let Err(e) = res {
+    pub fn complete(&mut self, result: Result<Js>) {
+        if let Err(e) = result {
             if self.logs.len() < 256 {
                 self.logs.push(format!("callback · {e}"))
             }
         }
     }
+    fn body_locked(&self, id: u32) -> bool {
+        matches!(self.node(id).values.get("body"),Some(Host(stream)) if self.node(*stream).values.get("locked")==Some(&Bool(true)))
+    }
+    fn response(
+        &mut self,
+        status: u32,
+        bytes: Vec<u8>,
+        headers: Vec<(String, String)>,
+    ) -> Result<Js> {
+        let id = self.create("#response", "")?;
+        let header = self.create("#headers", "")?;
+        for (key, value) in headers {
+            let key = key.to_ascii_lowercase();
+            self.node_mut(header)
+                .attrs
+                .entry(key)
+                .and_modify(|previous| {
+                    *previous = json!(format!("{}, {}", previous.as_str().unwrap_or(""), value))
+                })
+                .or_insert(json!(value));
+        }
+        let stream = self.create("#body", "")?;
+        self.node_mut(stream).parent = id;
+        self.node_mut(stream)
+            .values
+            .insert("locked".into(), Bool(false));
+        self.store_bytes(id, bytes)?;
+        self.node_mut(id).values.extend([
+            ("body".into(), Host(stream)),
+            ("status".into(), Number(status as f64)),
+            ("ok".into(), Bool((200..300).contains(&status))),
+            ("headers".into(), Host(header)),
+            ("bodyUsed".into(), Bool(false)),
+        ]);
+        Ok(Host(id))
+    }
+    pub fn finish_rejections(&mut self) {
+        for event in std::mem::take(&mut self.rejections) {
+            if self.logs.len() < 256
+                && self.node(event).values.get("defaultPrevented") != Some(&Bool(true))
+            {
+                self.logs.push(format!(
+                    "Unhandled promise rejection · {}",
+                    self.node(event).data
+                ))
+            }
+        }
+    }
     pub fn network_events(&mut self) {
+        let now = Instant::now();
+        while let Some(index) = self.abort_timers.iter().position(|(when, _)| *when <= now) {
+            let (_, signal) = self.abort_timers.swap_remove(index);
+            self.abort_signal(signal, Text("TimeoutError: request timed out".into()));
+        }
+        self.receive_fetches();
         self.media_events();
         if let Some((id, url)) = self.socket.clone() {
             let spec = json!([id, url, std::mem::take(&mut self.outgoing)]);
@@ -706,25 +837,161 @@ impl Dom {
                 }
             }
         }
-        let id = cmd["id"].as_u64().unwrap_or_default() as u32;
-        if id > 0 && (id as usize) < self.nodes.len() {
-            self.event(id, "click", true);
-            if matches!(self.node(id).tag.as_str(), "button" | "input") {
-                let mut up = self.node(id).parent;
-                while up > 0 {
-                    if self.node(up).tag == "form" {
-                        self.event(up, "submit", true);
-                        break;
+        let id = cmd["id"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| cmd["id"].as_str()?.parse().ok())
+            .unwrap_or_default();
+        if id == 0 || id as usize >= self.nodes.len() {
+            return;
+        }
+        let input = self.node(id).tag == "input";
+        let enter = input
+            && matches!(
+                self.attr(id, "type"),
+                None | Some("text" | "search" | "email" | "url" | "tel" | "password")
+            );
+        let Ok(ev) = self.create("#event", "") else {
+            return;
+        };
+        if enter {
+            self.node_mut(ev)
+                .values
+                .insert("key".into(), Text("Enter".into()));
+        }
+        self.node_mut(ev)
+            .values
+            .insert("cancelable".into(), Bool(true));
+        self.emit(id, if enter { "keydown" } else { "click" }, true, ev);
+        self.default_action = Some((id, ev));
+    }
+    // Drain queued listeners before deciding whether the browser should
+    // submit. A handler can cancel or replace the action on the same form.
+    pub fn after_event(&mut self) {
+        let Some((id, event)) = self.default_action.take() else {
+            return;
+        };
+        if self.node(event).values.get("defaultPrevented") == Some(&Bool(true)) {
+            return;
+        }
+        let kind = self
+            .node(event)
+            .values
+            .get("type")
+            .and_then(|v| v.text().ok())
+            .unwrap_or_default();
+        if kind == "submit" {
+            if !self
+                .attr(id, "method")
+                .is_none_or(|v| v.eq_ignore_ascii_case("get"))
+            {
+                return;
+            }
+            let action = self
+                .node(id)
+                .values
+                .get("action")
+                .and_then(|v| v.text().ok());
+            let Ok(mut url) = self.url.join(
+                action
+                    .as_deref()
+                    .or_else(|| self.attr(id, "action"))
+                    .unwrap_or(""),
+            ) else {
+                return;
+            };
+            if !matches!(url.scheme(), "http" | "https")
+                || url.origin() != self.url.origin()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return;
+            }
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            let mut pending = self.node(id).children.clone();
+            pending.reverse();
+            while let Some(child) = pending.pop() {
+                let node = self.node(child);
+                if matches!(node.tag.as_str(), "input" | "textarea" | "select")
+                    && !node.attrs.contains_key("disabled")
+                {
+                    let ty = self.attr(child, "type").unwrap_or("");
+                    let successful =
+                        !matches!(ty, "submit" | "image" | "button" | "reset" | "file")
+                            && (!matches!(ty, "checkbox" | "radio")
+                                || node.attrs.contains_key("checked"));
+                    if let Some(key) = self
+                        .attr(child, "name")
+                        .filter(|key| successful && !key.is_empty())
+                    {
+                        query.append_pair(key, self.attr(child, "value").unwrap_or(""));
                     }
-                    up = self.node(up).parent;
                 }
+                pending.extend(node.children.iter().rev())
+            }
+            let search = query.finish();
+            if search.len() > 65536 {
+                return;
+            }
+            url.set_query(Some(&search));
+            self.navigation = Some(url.into());
+            return;
+        }
+        if !matches!(self.node(id).tag.as_str(), "button" | "input")
+            || self.node(id).attrs.contains_key("disabled")
+        {
+            return;
+        }
+        if kind == "click"
+            && !self
+                .attr(id, "type")
+                .is_none_or(|v| v.eq_ignore_ascii_case("submit"))
+        {
+            return;
+        }
+        let mut up = self.node(id).parent;
+        while up > DOCUMENT {
+            if self.node(up).tag == "form" {
+                let Ok(ev) = self.create("#event", "") else {
+                    return;
+                };
+                self.node_mut(ev)
+                    .values
+                    .insert("cancelable".into(), Bool(true));
+                self.emit(up, "submit", true, ev);
+                self.default_action = Some((up, ev));
+                break;
+            }
+            up = self.node(up).parent
+        }
+    }
+    fn port_active(&self, port: u32) -> bool {
+        let fields = &self.node(port).values;
+        fields
+            .get("onmessage")
+            .is_some_and(|v| matches!(v, Object(_)))
+            || fields.get("started") == Some(&Bool(true))
+    }
+    pub fn due_timers(&mut self) {
+        // A message posted by a message handler belongs to the next turn.
+        for _ in 0..self.messages.len().min(64) {
+            let (port, data) = self.messages.pop_front().unwrap();
+            if !self.ports.contains_key(&port) {
+                continue;
+            }
+            if !self.port_active(port) {
+                self.messages.push_back((port, data));
+                continue;
+            }
+            if let Ok(event) = self.create("#event", "") {
+                self.node_mut(event).values.insert("data".into(), data);
+                self.emit(port, "message", false, event);
             }
         }
         let now = Instant::now();
         for timer in &mut self.timers {
             if timer.due <= now && self.jobs.len() < 1024 {
                 self.jobs.push_back(Job {
-                    continuation: None,
                     callback: timer.job.callback.clone(),
                     receiver: Host(WINDOW),
                     args: timer.job.args.clone(),
@@ -735,7 +1002,13 @@ impl Dom {
         self.timers.retain(|t| t.interval.is_some() || t.due > now);
     }
     pub fn delay(&self) -> u64 {
-        if !self.jobs.is_empty() {
+        if !self.jobs.is_empty()
+            || !self.xhr_steps.is_empty()
+            || self
+                .messages
+                .iter()
+                .any(|(port, _)| self.port_active(*port))
+        {
             return 1;
         }
         let mut next = self
@@ -748,6 +1021,16 @@ impl Dom {
                     .clamp(1, 60000) as u64
             })
             .min();
+        if !self.requests.is_empty() || !self.waiting_fetch.is_empty() {
+            next = Some(next.unwrap_or(8).min(8))
+        }
+        for (due, _) in &self.abort_timers {
+            let time = due
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 60000) as u64;
+            next = Some(time.min(next.unwrap_or(time)));
+        }
         if self.socket.is_some() || self.stream.is_some() {
             next = Some(next.unwrap_or(16).min(16));
         }

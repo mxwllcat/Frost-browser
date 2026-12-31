@@ -180,3 +180,129 @@ fn utf16_direct_eval_and_dynamic_closures() {
     );
     assert_eq!(js("let d=new Date(3);d.setTime(1); d.getTime()"), "1");
 }
+
+#[test]
+fn async_order_and_continuations() {
+    let source = r#"
+    let trace='';
+    let release;
+    const pending=new Promise(resolve=>{release=resolve});
+    async function read(){
+        trace+='start';
+        let n=1;
+        const v=n++ + await pending;
+        trace+=v;
+        return n;
+    }
+    const result=read();
+    result.then(v=>{trace+=v});
+    queueMicrotask(()=>{trace+='Q'});
+    trace+='sync';
+    release(6);
+    release(100);
+    "#;
+    let code = glacier_js::parse(source).unwrap();
+    let mut vm = glacier_js::Vm::new(&code, ());
+    vm.script(&code).unwrap();
+    vm.checkpoint().unwrap();
+    assert_eq!(
+        vm.script(&glacier_js::parse("trace").unwrap())
+            .unwrap()
+            .text()
+            .unwrap(),
+        "startsyncQ72"
+    );
+}
+
+#[test]
+fn rejection_identity_all_order_and_finally() {
+    let check = glacier_js::parse("trace").unwrap();
+    let code = glacier_js::parse(
+        r#"
+    let trace='';
+    let reason={code:42};
+    async function run(){
+        try {await Promise.reject(reason)}
+        catch(e){trace+=String(e===reason)}
+        finally{trace+='f'}
+        return (await Promise.all([Promise.resolve(2),3])).join(',');
+    }
+    run().finally(()=>{trace+='!'}).then(v=>{trace+=v});
+    "#,
+    )
+    .unwrap();
+    let mut vm = glacier_js::Vm::new(&code, ());
+    vm.script(&code).unwrap();
+    vm.checkpoint().unwrap();
+    assert_eq!(vm.script(&check).unwrap().text().unwrap(), "truef!2,3");
+}
+
+#[test]
+fn iterators_and_finally_resume_without_repeating_side_effects() {
+    let check = glacier_js::parse("trace").unwrap();
+    let code = glacier_js::parse(
+        r#"
+    let trace='';
+    async function read(){
+        let n=1;
+        for(const x of [3,4])n+=await Promise.resolve(x);
+        try{return n}finally{trace+='f';await 0}
+    }
+    async function fail(){
+        try{throw 9}finally{trace+='g';await 0}
+    }
+    read().then(v=>{trace+=v;return fail()}).catch(e=>{trace+=e});
+    "#,
+    )
+    .unwrap();
+    let mut vm = glacier_js::Vm::new(&code, ());
+    vm.script(&code).unwrap();
+    vm.checkpoint().unwrap();
+    assert_eq!(vm.script(&check).unwrap().text().unwrap(), "f8g9");
+}
+
+#[test]
+fn any_preserves_input_order_and_resolves_on_the_first_success() {
+    let code = glacier_js::parse(
+        r#"
+    let trace='';
+    async function check(){
+        trace+=await Promise.any([Promise.reject(2),7]);
+        let fail;
+        const late=new Promise((_,reject)=>{fail=reject});
+        const group=Promise.any([late,Promise.reject(4)]);
+        fail(3);
+        try{await group}catch(e){trace+=e.name+e.errors.join('')}
+        try{await Promise.any([])}catch(e){trace+=e.errors.length}
+    }
+    check();
+    "#,
+    )
+    .unwrap();
+    let check = glacier_js::parse("trace").unwrap();
+    let mut vm = glacier_js::Vm::new(&code, ());
+    vm.script(&code).unwrap();
+    vm.checkpoint().unwrap();
+    assert_eq!(
+        vm.script(&check).unwrap().text().unwrap(),
+        "7AggregateError340"
+    );
+}
+
+#[test]
+fn template_literals_in_async_expressions() {
+    assert_eq!(
+        js(r#"let n=2; `raw\n${n+1} ${`nested ${n}`} \${n} \``"#),
+        "raw\n3 nested 2 ${n} `"
+    );
+    assert!(parse("`missing end").is_err());
+    let check = parse("text").unwrap();
+    let code = parse(
+        "let text='';let i=0; (async()=>{text=`v${i++}:${await Promise.resolve(7)}:${i}`})();",
+    )
+    .unwrap();
+    let mut vm = glacier_js::Vm::new(&code, ());
+    vm.script(&code).unwrap();
+    vm.checkpoint().unwrap();
+    assert_eq!(vm.script(&check).unwrap().text().unwrap(), "v0:7:1");
+}

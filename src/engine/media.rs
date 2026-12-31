@@ -39,6 +39,7 @@ impl Dom {
             ("#media", "endOfStream") => Builtin("web:endOfStream"),
             ("#buffer", "appendBuffer") => Builtin("web:appendBuffer"),
             ("#buffer", "updating") => Bool(self.track_group(i)?.1.updating.contains(&i)),
+            ("video" | "audio", "readyState") if self.track_group(i).is_none() => Number(0.),
             ("#media", "readyState") => {
                 let (_, g) = self.track_group(i)?;
                 Text(
@@ -168,7 +169,12 @@ impl Dom {
             return Ok(Text(uri));
         }
         if op == "arrayBuffer" {
-            let data = self.buffers.remove(&i).ok_or("body already consumed")?;
+            if self.body_locked(i) || !self.buffers.contains_key(&i) {
+                let promise = self.create("#promise", "")?;
+                self.resolve(promise, Err("TypeError: body already consumed".into()))?;
+                return Ok(Host(promise));
+            }
+            let data = self.buffers.remove(&i).unwrap();
             let bytes = self.create("#arraybuffer", "")?;
             self.node_mut(bytes)
                 .values
@@ -207,12 +213,12 @@ impl Dom {
                     return Err("expected ArrayBuffer".into());
                 };
                 if bytes >= STYLE
-                    || self.node(bytes).tag != "#arraybuffer"
+                    || !matches!(self.node(bytes).tag.as_str(), "#arraybuffer" | "#bytes")
                     || source.updating.contains(&i)
                 {
                     return Err("invalid append".into());
                 }
-                let data = self.buffers.get(&bytes).ok_or("detached ArrayBuffer")?;
+                let data = self.bytes(bytes).ok_or("detached ArrayBuffer")?;
                 if command("append", slot, track as i32, "", data, 0., 0.) != 1. {
                     return Err("media append failed".into());
                 }

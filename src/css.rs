@@ -23,8 +23,20 @@ pub fn apply_document(
     motion: bool,
     root: &Value,
 ) {
+    apply_with_root(tree, css, dark, viewport, motion, root);
+}
+
+/// Also return declarations on the html element outside the paint snapshot.
+pub(crate) fn apply_with_root(
+    tree: &mut Value,
+    css: &str,
+    dark: bool,
+    viewport: u32,
+    motion: bool,
+    root: &Value,
+) -> String {
     let Some(rows) = tree.as_array_mut() else {
-        return;
+        return String::new();
     };
     // Rebuild a selector tree after JS mutations. Only structural attributes are used.
     let mut html = String::new();
@@ -305,6 +317,7 @@ pub fn apply_document(
         }
         vars.push(env)
     }
+    roots
 }
 use cssparser::{Parser, ParserInput, Token};
 type Vars = std::collections::BTreeMap<String, String>;

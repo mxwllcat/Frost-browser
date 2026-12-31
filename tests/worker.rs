@@ -2,6 +2,27 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
+// The interactive worker returns a snapshot while fetch is in flight.
+// Drive scheduled ticks as the UI does, preserving logs across snapshots.
+fn network_log(input: &mut impl Write, lines: &mut std::io::Lines<impl BufRead>) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut log = vec![];
+    loop {
+        let page: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        log.extend_from_slice(page[2].as_array().unwrap());
+        let delay = page[3].as_u64().unwrap();
+        if delay == 0 {
+            return log;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "request did not finish: {log:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(delay.min(20)));
+        writeln!(input, "{}", json!({"id":0})).unwrap();
+    }
+}
+
 #[test]
 fn interactive_page() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_frost"))
@@ -312,8 +333,10 @@ fn https_proxy_receives_a_numeric_public_target_and_cannot_serve_plaintext() {
     let html = r#"<script>
     fetch('https://example.org/media').then(()=>console.log('unexpected'),()=>console.log('blocked'));
     </script>"#;
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     writeln!(
-        child.stdin.take().unwrap(),
+        input,
         "{}",
         json!({"url":"https://demo.invalid/","html":html})
     )
@@ -350,10 +373,11 @@ fn https_proxy_receives_a_numeric_public_target_and_cannot_serve_plaintext() {
     }
     socket.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n").unwrap();
     drop(socket);
-    let result = child.wait_with_output().unwrap();
-    assert!(result.status.success());
-    let record: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(record[2][0], "blocked");
+    let log = network_log(&mut input, &mut lines);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert!(log.contains(&json!("blocked")), "{log:?}");
+    assert!(!log.contains(&json!("unexpected")));
 }
 
 #[test]
@@ -1354,8 +1378,8 @@ fn binary_fetch_keeps_view_bounds_and_content_encoding() {
         .parse::<usize>()
         .unwrap();
     writeln!(input, "{}", json!({"id":id,"fields":{}})).unwrap();
-    let page: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-    assert_eq!(page[2][0], "ok ok true", "{}", page[2]);
+    let log = network_log(&mut input, &mut lines);
+    assert!(log.contains(&json!("ok ok true")), "{log:?}");
     drop(input);
     assert!(child.wait().unwrap().success());
     responder.join().unwrap();
@@ -1550,21 +1574,16 @@ fn excess_fetch_gets_resume_on_next_tick() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    writeln!(
-        child.stdin.take().unwrap(),
-        "{}\n{}",
-        json!({"url":url,"html":html}),
-        json!({"id":0})
-    )
-    .unwrap();
-    let result = child.wait_with_output().unwrap();
-    assert!(result.status.success());
-    let pages: Vec<Value> = serde_json::Deserializer::from_slice(&result.stdout)
-        .into_iter()
-        .map(Result::unwrap)
-        .collect();
-    assert!(pages[0][3].as_i64().unwrap() > 0);
-    assert!(pages[1][2].to_string().contains("finished 33 ok"));
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    writeln!(input, "{}", json!({"url":url,"html":html})).unwrap();
+    let first: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert!(first[3].as_i64().unwrap() > 0);
+    writeln!(input, "{}", json!({"id":0})).unwrap();
+    let log = network_log(&mut input, &mut lines);
+    assert!(log.contains(&json!("finished 33 ok")), "{log:?}");
+    drop(input);
+    assert!(child.wait().unwrap().success());
     responder.join().unwrap();
 }
 

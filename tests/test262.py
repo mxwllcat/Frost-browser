@@ -1,4 +1,4 @@
-"""Run synchronous, self-checking Test262 scripts in fresh processes.
+"""Run classic Test262 expressions in fresh processes.
 
 Use the upstream sta.js for Test262Error. This positive subset does not
 use assert.js helpers. Run classic scripts in sloppy mode only.
@@ -47,25 +47,80 @@ def cases(root):
                 yield path
 
 
+# Equivalent assertions in the syntax supported by the interpreter. These
+# run in the same realm as the original test. A failed assertion rejects
+# the case even when the runner would otherwise exit successfully.
+ASYNC_HARNESS = """
+function assert(flag) { if (flag !== true) throw new Test262Error('failed assertion'); }
+assert.sameValue = function (a, b) {
+    if (a !== b) {
+        if (a !== a && b !== b) return;
+        throw new Test262Error('sameValue failed');
+    }
+    if (a === 0 && 1/a !== 1/b) throw new Test262Error('different zero signs');
+};
+assert.notSameValue = function (a, b) {
+    if (a === b) {
+        if (a === 0 && 1/a !== 1/b) return;
+        throw new Test262Error('notSameValue failed');
+    }
+    if (a !== a && b !== b) throw new Test262Error('both NaN');
+};
+assert.throws = function (kind, fn) {
+    try { fn(); } catch (e) {
+        assert.sameValue(e.constructor, kind);
+        return;
+    }
+    throw new Test262Error('missing exception');
+};
+assert.compareArray = function (got, expected) {
+    assert.sameValue(got.length, expected.length);
+    for (let i=0; i<expected.length; i++) assert.sameValue(got[i], expected[i]);
+};
+function asyncTest(test) { test().then(()=>$DONE(), e=>$DONE(e)); }
+"""
+
+
+def async_cases(root, promises):
+    directory = root / ("test/built-ins/Promise" if promises else "test/language/expressions/await")
+    for path in sorted(directory.rglob("*.js")):
+
+        meta = path.read_text().split("/*---", 1)[-1].split("---*/", 1)[0]
+        if "flags: [async]" not in meta or "negative:" in meta:
+            continue
+        if promises and "includes:" in meta:
+            continue
+        yield path
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--await", dest="asynchronous", action="store_true",
+                        help="run the positive async await expression group with Glacier JS")
+    mode.add_argument("--promises", action="store_true",
+                      help="run positive async Promise tests without extra harness files")
     args = parser.parse_args()
-    tests = list(cases(args.suite))
+    args.asynchronous |= args.promises
+    tests = list(async_cases(args.suite, args.promises) if args.asynchronous else cases(args.suite))
     if not tests:
         raise SystemExit("No tests selected")
     with tempfile.TemporaryDirectory() as workdir:
         prelude = (args.suite / "harness/sta.js").read_text()
+        if args.asynchronous:
+            prelude += "\n" + ASYNC_HARNESS
         scripts = []
         for test in tests:
-            path = Path(workdir) / (test.parent.name + "-" + test.name)
+            path = Path(workdir) / "-".join(test.relative_to(args.suite / "test").parts[1:])
             path.write_text(prelude + "\n" + test.read_text())
             scripts.append(path)
-        for engine in ENGINES:
+        for engine in (ENGINES[:1] if args.asynchronous else ENGINES):
             counts = Counter()
             for test in scripts:
                 try:
-                    result = subprocess.run([engine, test], timeout=5, capture_output=True)
+                    command = [engine, "--async-test", test] if args.asynchronous else [engine, test]
+                    result = subprocess.run(command, timeout=5, capture_output=True)
                 except subprocess.TimeoutExpired:
                     counts["timeout"] += 1
                     continue

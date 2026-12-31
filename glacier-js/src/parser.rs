@@ -8,6 +8,7 @@ pub(crate) enum Node<'a> {
     Number(f64),
     Text(String),
     Units(Vec<u16>),
+    Template(Vec<Id>),
     Bool(bool),
     Null,
     Name(&'a str),
@@ -16,7 +17,15 @@ pub(crate) enum Node<'a> {
     Member(Id, Id),
     Construct(Id, Vec<Id>),
     Arrow(Vec<&'a str>, Id),
-    Function(Vec<&'a str>, Id, std::ops::Range<usize>),
+    Function(Vec<&'a str>, Option<&'a str>, Id, std::ops::Range<usize>),
+    Async(Id),
+    Getter(Id),
+    AsyncGenerator(Id),
+    Yield(Id),
+    Iterate(&'a str, &'a str, Id, Id, bool),
+    Await(Id),
+    Spread(Id),
+    Unpack(Vec<(&'a str, &'a str)>, Id),
     Call(Id, Vec<Id>),
     Unary(&'a str, Id),
     Binary(&'a str, Id, Id),
@@ -43,6 +52,7 @@ pub struct Program<'a> {
     pub(crate) exports: Vec<(&'a str, &'a str)>,
     pub(crate) nodes: Vec<Node<'a>>,
     pub(crate) root: Id,
+    pub(crate) top_level_await: bool,
     pub(crate) source: &'a str,
 }
 
@@ -55,6 +65,9 @@ struct Parser<'a> {
     nodes: Vec<Node<'a>>,
     depth: usize,
     functions: usize,
+    top_level_await: bool,
+    asynchronous: bool,
+    generator: bool,
     newline: bool,
     last_end: usize,
     max_nodes: usize,
@@ -83,6 +96,9 @@ fn parse_source(src: &str, max_nodes: usize, module: bool) -> Result<Program<'_>
         nodes: Vec::new(),
         depth: 0,
         functions: 0,
+        top_level_await: false,
+        asynchronous: module,
+        generator: false,
         newline: false,
         last_end: 0,
         max_nodes,
@@ -93,6 +109,7 @@ fn parse_source(src: &str, max_nodes: usize, module: bool) -> Result<Program<'_>
         .map_err(|msg| format!("{msg} at byte {}", p.lexer.offset() - p.token.len()))?;
     Ok(Program {
         imports: p.imports,
+        top_level_await: p.top_level_await,
         exports: p.exports,
         source: src,
         nodes: p.nodes,
@@ -225,6 +242,10 @@ impl<'a> Parser<'a> {
     }
     fn statement_inner(&mut self) -> Result<Id> {
         let start = self.lexer.offset() - self.token.len();
+        let async_decl = self.token == "async" && self.peek_function()?;
+        if async_decl {
+            self.advance()?;
+        }
         let kind = self.token;
         let node = match kind {
             ";" => {
@@ -276,7 +297,25 @@ impl<'a> Parser<'a> {
             }
             "for" => {
                 self.advance()?;
+                let asynchronous = self.asynchronous && self.take("await")?;
+                self.top_level_await |= asynchronous && self.functions == 0;
                 self.expect("(")?;
+                if matches!(self.token, "let" | "const" | "var") {
+                    let mut lookahead = self.lexer.clone();
+                    let name = lookahead.next()?;
+                    if identifier(name) && lookahead.next()? == "of" {
+                        let kind = self.advance()?;
+                        let name = self.name()?;
+                        self.expect("of")?;
+                        let source = self.expr(1)?;
+                        self.expect(")")?;
+                        let body = self.statement()?;
+                        return Ok(self.add(Node::Iterate(kind, name, source, body, asynchronous)));
+                    }
+                }
+                if asynchronous {
+                    return Err("expected for-await-of binding".into());
+                }
                 let init = if self.take(";")? {
                     None
                 } else if matches!(self.token, "var" | "let" | "const") {
@@ -302,14 +341,31 @@ impl<'a> Parser<'a> {
             }
             "function" => {
                 self.advance()?;
+                let generator = async_decl && self.take("*")?;
                 let name = self.name()?;
-                let func = self.function(start)?;
+                let func = self.function(start, async_decl, generator)?;
                 Node::Declare(kind, vec![(name, Some(func))])
             }
             _ => {
                 let value = match kind {
                     "var" | "let" | "const" => {
                         self.advance()?;
+                        if self.take("{")? {
+                            let mut keys = vec![];
+                            while self.token != "}" {
+                                let field = self.name()?;
+                                let local = if self.take(":")? { self.name()? } else { field };
+                                keys.push((field, local));
+                                if !self.take(",")? {
+                                    break;
+                                }
+                            }
+                            self.expect("}")?;
+                            self.expect("=")?;
+                            let value = self.expr(1)?;
+                            self.take(";")?;
+                            return Ok(self.add(Node::Unpack(keys, value)));
+                        }
                         let mut vars = vec![];
                         loop {
                             let name = self.name()?;
@@ -354,23 +410,48 @@ impl<'a> Parser<'a> {
         };
         Ok(self.add(node))
     }
-    fn arrow(&mut self, params: Vec<&'a str>) -> Result<Id> {
+    fn peek_function(&self) -> Result<bool> {
+        let mut lexer = self.lexer.clone();
+        let token = lexer.next()?;
+        Ok(token == "function" && !lexer.has_line_break(self.lexer.offset(), token.len()))
+    }
+    fn arrow(&mut self, params: Vec<&'a str>, asynchronous: bool) -> Result<Id> {
+        let previous = std::mem::replace(&mut self.asynchronous, asynchronous);
         let body = if self.take("{")? {
             self.functions += 1;
             let block = self.list("}", true)?;
             self.functions -= 1;
             block
         } else {
+            self.functions += 1;
             let value = self.expr(1)?;
+            self.functions -= 1;
             self.add(Node::Return(Some(value)))
         };
-        Ok(self.add(Node::Arrow(params, body)))
+        self.asynchronous = previous;
+        let function = self.add(Node::Arrow(params, body));
+        Ok(if asynchronous {
+            self.add(Node::Async(function))
+        } else {
+            function
+        })
     }
 
-    fn function(&mut self, start: usize) -> Result<Id> {
+    fn function(&mut self, start: usize, asynchronous: bool, generator: bool) -> Result<Id> {
+        let saved = std::mem::replace(&mut self.generator, generator);
+        let previous = std::mem::replace(&mut self.asynchronous, asynchronous);
         self.expect("(")?;
+        let mut rest = None;
         let mut args = vec![];
         while self.token != ")" {
+            if self.take("...")? {
+                let name = self.name()?;
+                if args.contains(&name) {
+                    return Err("duplicate rest parameter".into());
+                }
+                rest = Some(name);
+                break;
+            }
             args.push(self.name()?);
             if !self.take(",")? {
                 break;
@@ -381,7 +462,16 @@ impl<'a> Parser<'a> {
         self.functions += 1;
         let body = self.list("}", true)?;
         self.functions -= 1;
-        Ok(self.add(Node::Function(args, body, start..self.last_end)))
+        self.asynchronous = previous;
+        let function = self.add(Node::Function(args, rest, body, start..self.last_end));
+        self.generator = saved;
+        Ok(if generator {
+            self.add(Node::AsyncGenerator(function))
+        } else if asynchronous {
+            self.add(Node::Async(function))
+        } else {
+            function
+        })
     }
     fn args(&mut self, end: &str) -> Result<Vec<Id>> {
         let mut args = vec![];
@@ -399,12 +489,85 @@ impl<'a> Parser<'a> {
     }
     fn expression(&mut self, min: u8) -> Result<Id> {
         let start = self.lexer.offset() - self.token.len();
+        if self.token == "`" {
+            let mut parts = vec![];
+            loop {
+                let (chunk, end) = self.lexer.template_chunk()?;
+                if !chunk.is_empty() {
+                    parts.push(self.add(Node::Units(chunk)))
+                }
+                self.advance()?;
+                if end {
+                    break;
+                }
+                parts.push(self.expr(0)?);
+                if self.token != "}" {
+                    return Err("unterminated template expression".into());
+                }
+            }
+            let template = self.add(Node::Template(parts));
+            return self.tail(template, min);
+        }
         let token = self.advance()?;
         let node = match token {
+            "..." => Node::Spread(self.expr(1)?),
+            "yield" if self.generator => {
+                if self.token == "*" {
+                    return Err("delegated yield not supported".into());
+                }
+                let value = if self.newline || matches!(self.token, "}" | ";") {
+                    self.add(Node::Name("undefined"))
+                } else {
+                    self.expr(1)?
+                };
+                Node::Yield(value)
+            }
+            "await" if self.asynchronous => {
+                self.top_level_await |= self.functions == 0;
+                Node::Await(self.expr(14)?)
+            }
+            "async" if !self.newline && self.token == "function" => {
+                self.advance()?;
+                let generator = self.take("*")?;
+                if self.token != "(" {
+                    self.name()?;
+                }
+                let id = self.function(start, true, generator)?;
+                return self.tail(id, min);
+            }
+            "async" if !self.newline && self.token == "(" => {
+                self.advance()?;
+                let params = self.args(")")?;
+                if self.take("=>")? {
+                    let names = params
+                        .into_iter()
+                        .map(|id| match self.nodes[id] {
+                            Node::Name(n) => Ok(n),
+                            _ => Err("invalid arrow parameter".to_string()),
+                        })
+                        .collect::<Result<_>>()?;
+                    return self.arrow(names, true);
+                }
+                let callee = self.add(Node::Name("async"));
+                Node::Call(callee, params)
+            }
+            "async"
+                if !self.newline
+                    && self.token != "=>"
+                    && self
+                        .token
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$') =>
+            {
+                let name = self.name()?;
+                self.expect("=>")?;
+                return self.arrow(vec![name], true);
+            }
             "true" | "false" => Node::Bool(token == "true"),
             "null" => Node::Null,
             "function" => {
-                let id = self.function(start)?;
+                let id = self.function(start, false, false)?;
                 return self.tail(id, min);
             }
             "(" => {
@@ -417,7 +580,7 @@ impl<'a> Parser<'a> {
                             _ => Err("invalid arrow parameter".to_string()),
                         })
                         .collect::<Result<_>>()?;
-                    return self.arrow(names);
+                    return self.arrow(names, false);
                 }
                 if args.len() != 1 {
                     return Err("expected one expression".into());
@@ -426,13 +589,14 @@ impl<'a> Parser<'a> {
             }
             name if identifier(name) && self.token == "=>" && !self.newline => {
                 self.advance()?;
-                return self.arrow(vec![name]);
+                return self.arrow(vec![name], false);
             }
             "[" => Node::Array(self.args("]")?),
             "{" => {
                 let mut fields = vec![];
                 while self.token != "}" {
                     let key = self.advance()?;
+                    let raw = key;
                     let key = if key.starts_with(['\'', '"']) {
                         string(key)?
                     } else if identifier(key) || key.parse::<u32>().is_ok() {
@@ -440,8 +604,30 @@ impl<'a> Parser<'a> {
                     } else {
                         return Err("object key".into());
                     };
-                    self.expect(":")?;
-                    fields.push((key, self.expr(1)?));
+                    if key == "get" && identifier(self.token) {
+                        let name = self.name()?;
+                        let method = self.function(start, false, false)?;
+                        if !matches!(&self.nodes[method],Node::Function(params,None,_,_) if params.is_empty())
+                        {
+                            return Err("getter parameters".into());
+                        }
+                        let accessor = self.add(Node::Getter(method));
+                        fields.push((name.into(), accessor));
+                        if !self.take(",")? {
+                            break;
+                        }
+                        continue;
+                    }
+                    let value = if self.take(":")? {
+                        self.expr(1)?
+                    } else if self.token == "(" {
+                        self.function(start, false, false)?
+                    } else if identifier(raw) {
+                        self.add(Node::Name(raw))
+                    } else {
+                        return Err("expected property value".into());
+                    };
+                    fields.push((key, value));
                     if !self.take(",")? {
                         break;
                     }
@@ -483,6 +669,21 @@ impl<'a> Parser<'a> {
                 }
             }
             _ if identifier(token) => Node::Name(token),
+            _ if token.starts_with('0')
+                && matches!(
+                    token.as_bytes().get(1),
+                    Some(b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
+                ) =>
+            {
+                let radix = match token.as_bytes()[1].to_ascii_lowercase() {
+                    b'x' => 16,
+                    b'o' => 8,
+                    _ => 2,
+                };
+                Node::Number(token[2..].chars().fold(0., |acc, c| {
+                    acc * radix as f64 + c.to_digit(radix).unwrap_or_default() as f64
+                }))
+            }
             _ => Node::Number(token.parse().map_err(|_| format!("unexpected {token:?}"))?),
         };
         let id = self.add(node);

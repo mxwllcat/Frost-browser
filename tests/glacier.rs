@@ -217,11 +217,12 @@ fn same_origin_fetch_text_promise_and_module_dependencies() {
     <script>fetch('/data').then(r=>r.json()).then(data=>{document.title=data.info.title;});</script>"#,
     );
     cmd["url"] = json!(base);
-    let response = worker(&[cmd]);
+    let frames = poll_page(&cmd, |frame| frame[0] == "from network");
+    let response = frames.last().unwrap();
     let paths = task.join().unwrap();
     assert_eq!(paths.len(), 3, "{response:?}");
-    assert_eq!(response[0][0], "from network", "{response:?}");
-    assert_eq!(response[0][2][0], "5", "{response:?}");
+    assert_eq!(response[0], "from network", "{response:?}");
+    assert_eq!(frames[0][2][0], "5", "{response:?}");
 }
 
 #[test]
@@ -307,4 +308,209 @@ fn classic_and_module_downloads_overlap_and_respect_execution_order() {
     let response = worker(&[page]);
     server.join().unwrap();
     assert_eq!(response[0][0], "classic module", "{}", response[0][2]);
+}
+
+// Async network replies arrive on later worker ticks. Drive the same
+// protocol as the GUI while preserving the original first snapshot.
+fn poll_page(page: &Value, mut done: impl FnMut(&Value) -> bool) -> Vec<Value> {
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_frost"))
+        .arg("--worker")
+        .env_remove("FROST_GLACIER_JS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let start = Instant::now();
+    let mut frames = vec![];
+    let mut command = page.clone();
+    loop {
+        writeln!(input, "{command}").unwrap();
+        let mut line = String::new();
+        assert_ne!(output.read_line(&mut line).unwrap(), 0);
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        let delay = frame[3].as_u64().unwrap();
+        let ready = done(&frame);
+        frames.push(frame);
+        if ready || delay == 0 || start.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay.min(20)));
+        command = json!({"id":0});
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    frames
+}
+
+#[test]
+fn await_and_microtasks_keep_exception_identity_and_execution_order() {
+    let frames = worker(&[document(
+        r#"<script>
+    let trace='';
+    async function read(p){trace+='a';const result=await p;trace+=result;return 3}
+    let release;
+    const pending=new Promise(resolve=>{release=resolve});
+    const result=read(pending);
+    trace+='b';
+    release('c');
+    queueMicrotask(()=>{trace+='d'});
+    Promise.all([result,Promise.resolve(2)]).then(values=>console.log(trace,values.join('/')));
+    </script><script>
+    const err={message:'reason'};
+    (async()=>{try{await Promise.reject(err)}catch(e){console.log(e===err)}finally{console.log('end')}})();
+    </script>"#,
+    )]);
+    assert_eq!(
+        &frames[0][2].as_array().unwrap()[..3],
+        &[json!("abcd 3/2"), json!("true"), json!("end")]
+    );
+}
+
+#[test]
+fn pending_fetch_does_not_block_a_timer_or_another_request() {
+    use std::{net::TcpListener, time::Duration};
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut page = document(
+        r#"<script>
+        let trace='';
+        setTimeout(()=>{trace+='timer';document.title=trace},0);
+        async function get(url){
+          const res=await fetch(url);
+          return await res.text();
+        }
+        Promise.all([get('/slow'),get('/fast')]).then(parts=>{document.title=trace+parts.join('')});
+    </script>"#,
+    );
+    page["url"] = json!(format!("http://{}/", server.local_addr().unwrap()));
+    server.set_nonblocking(true).unwrap();
+    let (release, gate) = std::sync::mpsc::channel();
+    let responder = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let mut clients = vec![];
+        while clients.len() < 2 {
+            match server.accept() {
+                Ok((client, _)) => {
+                    client.set_nonblocking(false).unwrap();
+                    client
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut lines = BufReader::new(&client).lines();
+                    let path = lines
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .to_string();
+                    while let Some(Ok(line)) = lines.next() {
+                        if line.is_empty() {
+                            break;
+                        }
+                    }
+                    clients.push((client, path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(4),
+                        "GET requests serialized"
+                    );
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        gate.recv_timeout(Duration::from_secs(3))
+            .expect("timer blocked by network");
+        clients.sort_by_key(|(_, path)| path.clone());
+        for (mut client, path) in clients {
+            write!(
+                client,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{path}",
+                path.len()
+            )
+            .unwrap();
+        }
+    });
+    let mut signalled = false;
+    let frames = poll_page(&page, |frame| {
+        if !signalled && frame[0] == "timer" {
+            release.send(()).unwrap();
+            signalled = true
+        }
+        frame[0] == "timer/slow/fast"
+    });
+    responder.join().unwrap();
+    assert!(frames[0][3].as_u64().unwrap() > 0);
+    assert_eq!(frames.last().unwrap()[0], "timer/slow/fast", "{frames:?}");
+}
+
+#[test]
+fn module_await_consumes_once_and_cancels_an_active_transfer() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut page = document(
+        r#"<script type="module">
+    const res=await fetch('data:text/plain,ok');
+    console.log(res.bodyUsed, await res.text(),res.bodyUsed);
+    try{await res.text()}catch(e){console.log(e.name)}
+    const controller=new AbortController();
+    const pending=fetch('/hang',{signal:controller.signal});
+    controller.abort();
+    try{await pending}catch(e){console.log(e.name)}
+    </script>"#,
+    );
+    page["url"] = json!(format!("http://{}/", listener.local_addr().unwrap()));
+    let frames = poll_page(&page, |frame| {
+        frame[2].as_array().unwrap().contains(&json!("AbortError"))
+    });
+    assert_eq!(
+        &frames[0][2].as_array().unwrap()[..3],
+        &[
+            json!("false ok true"),
+            json!("TypeError"),
+            json!("AbortError")
+        ]
+    );
+}
+
+#[test]
+fn utf8_transforms_keep_chunk_boundaries() {
+    let frames = worker(&[document(
+        r#"<script type="module">
+    const s=new ReadableStream({start(c){c.enqueue('в');c.enqueue('🙂');c.close()}});
+    const reader=s.pipeThrough(new TextEncoderStream()).pipeThrough(new TextDecoderStream()).getReader();
+    console.log((await reader.read()).value,(await reader.read()).value,(await reader.read()).done);
+    </script>"#,
+    )]);
+    assert_eq!(frames[0][2][0], "в 🙂 true");
+}
+
+#[test]
+fn xhr_async_order_and_reopen() {
+    let frames = poll_page(
+        &document(
+            r#"<script>
+    let order='';
+    const x=new XMLHttpRequest();
+    x.onreadystatechange=()=>{order+=x.readyState};
+    x.onload=()=>{document.title=order+' '+x.status+' '+x.responseText+' '+x.getResponseHeader('Content-Type')};
+    x.open('GET','data:text/plain,old');
+    x.send();
+    x.abort();
+    order='';
+    x.open('GET','data:text/plain,ok');
+    x.send();
+    order+='s';
+    </script>"#,
+        ),
+        |frame| frame[0].as_str().unwrap_or("").contains("ok"),
+    );
+    assert_eq!(
+        frames.last().unwrap()[0],
+        "1s234 200 ok text/plain",
+        "{frames:?}"
+    );
 }

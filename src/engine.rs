@@ -14,6 +14,7 @@ struct Net {
     base: Url,
     http: Easy,
     left: u8,
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 
     static_only: bool,
     media: (bool, u32, bool),
@@ -182,6 +183,7 @@ impl Net {
             base,
             http: Easy::new(),
             left: 32,
+            cancelled: None,
 
             static_only,
             media: (false, 1060, true),
@@ -402,6 +404,8 @@ fn preflight(
     h.custom_request(method).map_err(|e| e.to_string())
 }
 type TransferResult = Result<(u32, Vec<u8>, Vec<(String, String)>), String>;
+mod fetch;
+use fetch::{FetchJob, FetchRequest};
 fn transfer(
     path: &str,
     method: &str,
@@ -416,7 +420,7 @@ fn transfer(
         // A player can fetch the first segment before it attaches its
         // MediaSource. A media gesture covers that first batch as well.
         let limit = (resource == Resource::Fetch).then(|| {
-            if crate::mse::active()
+            if (!LOADER_THREAD.get() && crate::mse::active())
                 || n.media_action
                     .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
             {
@@ -569,6 +573,8 @@ fn transfer(
             h.post_fields_copy(data).map_err(|e| e.to_string())?;
         }
         h.http_headers(headers).map_err(|e| e.to_string())?;
+        let cancelled = &n.cancelled;
+        h.progress(cancelled.is_some()).map_err(|e| e.to_string())?;
         let mut bytes = Vec::new();
         let mut failure = None;
         unsafe extern "C" {
@@ -580,6 +586,10 @@ fn transfer(
         let mut visible = Vec::new();
         let result = {
             let mut tr = h.transfer();
+            if let Some(flag) = cancelled {
+                tr.progress_function(|_, _, _, _| !flag.load(std::sync::atomic::Ordering::Relaxed))
+                    .map_err(|e| e.to_string())?;
+            }
             if external || resource == Resource::Fetch {
                 tr.header_function(|line| {
                     if line.starts_with(b"HTTP/") {
@@ -1225,6 +1235,31 @@ fn page(
             Ok(code) => vm.script(code).map(|_| ()),
             Err(e) => Err(e.clone()),
         };
+        if let Err(error) = &result {
+            if std::env::var_os("FROST_TRACE_ERRORS").is_some() {
+                let stage = if program.is_err() { "parse" } else { "execute" };
+                let (kind, info) = if stage == "parse" {
+                    ("SyntaxError", "")
+                } else if error.starts_with("EngineError VM stack") {
+                    ("EngineError", "VM stack")
+                } else if let Some((kind, name)) = error.split_once(": ") {
+                    if kind == "ReferenceError"
+                        && name
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+                    {
+                        (kind, name)
+                    } else {
+                        ("Error", "")
+                    }
+                } else if error.starts_with("EngineError VM stack") {
+                    ("EngineError", "VM stack")
+                } else {
+                    ("Error", "")
+                };
+                eprintln!("Glacier JS + {stage} {label} {kind} {info}");
+            }
+        }
         match result {
             Ok(_) => completed += 1,
             Err(e) => logs.push(format!(
@@ -1306,18 +1341,37 @@ fn page(
             vm.host.dirty = true
         }
         dispatch(&mut vm);
+        vm.host.after_event();
+        dispatch(&mut vm);
+        vm.host.after_event();
+        vm.host.due_timers();
+        dispatch(&mut vm);
     }
     Ok(())
 }
 
 fn dispatch(vm: &mut Vm<'_, dom::Dom>) {
     let _guard = ExecutionGuard::for_callback();
+    let microtasks = vm.checkpoint();
+    vm.host
+        .complete(microtasks.map(|_| glacier_js::Value::Undefined));
+    vm.report_rejections();
     for _ in 0..1024 {
+        if vm.host.jobs.is_empty() {
+            vm.host.advance_xhr(false)
+        }
         let Some(job) = vm.host.jobs.pop_front() else {
             break;
         };
         let result = vm.dispatch(job.callback, job.receiver, job.args);
-        vm.host.complete(job.continuation, result)
+        vm.host.complete(result);
+        let microtasks = vm.checkpoint();
+        vm.host
+            .complete(microtasks.map(|_| glacier_js::Value::Undefined));
+        vm.report_rejections();
+    }
+    if vm.host.jobs.is_empty() {
+        vm.host.finish_rejections()
     }
 }
 

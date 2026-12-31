@@ -15,21 +15,91 @@ fn global(name: &str) -> Option<Js> {
         "clearTimeout" | "clearInterval" => Builtin("web:clearTimeout"),
         "requestAnimationFrame" => Builtin("web:requestAnimationFrame"),
         "cancelAnimationFrame" => Builtin("web:clearTimeout"),
-        "queueMicrotask" => Builtin("web:queueMicrotask"),
+        "dispatchEvent" => Builtin("web:dispatchEvent"),
         "addEventListener" => Builtin("web:addEventListener"),
         "removeEventListener" => Builtin("web:removeEventListener"),
         "WebSocket" => Builtin("new:WebSocket"),
         "EventSource" => Builtin("new:EventSource"),
         "Event" => Builtin("new:Event"),
+        "PromiseRejectionEvent" => Builtin("new:PromiseRejectionEvent"),
         "MediaSource" => Builtin("new:MediaSource"),
-        "URL" => Host(URL_API),
-        "Promise" => Host(PROMISE),
+        "URL" => Builtin("new:URL"),
+        "AbortController" => Builtin("new:AbortController"),
+        "AbortSignal" => Builtin("new:AbortSignal"),
+        "Request" => Builtin("new:Request"),
         "fetch" => Builtin("web:fetch"),
+        "MessageChannel" => Builtin("new:MessageChannel"),
+        "XMLHttpRequest" => Builtin("new:XMLHttpRequest"),
+        "Response" => Builtin("new:Response"),
+        "Uint8Array" => Builtin("new:Uint8Array"),
+        "Blob" => Builtin("new:Blob"),
+        "btoa" => Builtin("web:btoa"),
+        "atob" => Builtin("web:atob"),
+        "TextEncoder" => Builtin("new:TextEncoder"),
+        "TextDecoder" => Builtin("new:TextDecoder"),
+        "TextEncoderStream" => Builtin("new:TextEncoderStream"),
+        "TextDecoderStream" => Builtin("new:TextDecoderStream"),
+        "ReadableStream" => Builtin("new:ReadableStream"),
         _ => return None,
     })
 }
 
 impl Host for Dom {
+    fn next_immediate(&mut self) -> Option<(Js, Js, Vec<Js>)> {
+        if self.urgent.is_empty() {
+            self.advance_xhr(true)
+        }
+        self.urgent
+            .pop_front()
+            .map(|job| (job.callback, job.receiver, job.args))
+    }
+    fn host_instance(&self, id: u32, kind: &str) -> bool {
+        id < STYLE
+            && matches!(
+                (self.node(id).tag.as_str(), kind),
+                ("#rejection", "new:PromiseRejectionEvent" | "new:Event")
+                    | ("#event", "new:Event")
+                    | ("#xhr", "new:XMLHttpRequest")
+                    | ("#response", "new:Response")
+                    | ("#bytes", "new:Uint8Array")
+                    | ("#media", "new:MediaSource")
+            )
+    }
+    fn report_error(&mut self, stage: &str, kind: &str, identifier: Option<&str>) {
+        if self.trace_left == 0 {
+            return;
+        }
+        self.trace_left -= 1;
+        if let Some(name) = identifier {
+            eprintln!("Glacier JS + {stage} {kind} {name} is not defined")
+        } else {
+            eprintln!("Glacier JS + {stage} {kind}")
+        }
+    }
+    fn unhandled(&mut self, promise: Js, reason: Js, detail: &str) {
+        if let Ok(event) = self.create("#rejection", detail) {
+            self.node_mut(event).values.extend([
+                ("reason".into(), reason),
+                ("promise".into(), promise),
+                ("cancelable".into(), Bool(true)),
+            ]);
+            self.emit(WINDOW, "unhandledrejection", false, event);
+            self.rejections.push(event);
+        }
+    }
+
+    fn is_promise(&self, id: u32) -> bool {
+        id < STYLE && self.node(id).tag == "#promise"
+    }
+    fn settled(&mut self) -> Option<(u32, bool, Js)> {
+        while let Some((id, failed, value)) = self.settlements.pop_front() {
+            if self.node(id).tag != "#xhrTask" {
+                return Some((id, failed, value));
+            }
+            self.xhr_result(id, failed, value);
+        }
+        None
+    }
     fn global(&mut self, key: &str) -> Option<Js> {
         self.node(WINDOW)
             .values
@@ -64,6 +134,126 @@ impl Host for Dom {
                 _ => Text(self.style(i, &css_key(key))),
             });
         }
+        let tag = self.node(i).tag.as_str();
+        if tag == "#match" {
+            match key {
+                "addListener" => return Ok(Builtin("web:mediaListen")),
+                "removeListener" => return Ok(Builtin("web:mediaUnlisten")),
+                _ => {}
+            }
+        }
+        if tag == "#port" {
+            match key {
+                "postMessage" => return Ok(Builtin("web:portPost")),
+                "close" => return Ok(Builtin("web:portClose")),
+                "start" => return Ok(Builtin("web:portStart")),
+                _ => {}
+            }
+        }
+        if tag == "#xhr" {
+            match key {
+                "open" => return Ok(Builtin("web:xhrOpen")),
+                "send" => return Ok(Builtin("web:xhrSend")),
+                "abort" => return Ok(Builtin("web:xhrAbort")),
+                "setRequestHeader" => return Ok(Builtin("web:xhrHeader")),
+                "getResponseHeader" => return Ok(Builtin("web:xhrResponseHeader")),
+                "UNSENT" => return Ok(Number(0.)),
+                "OPENED" => return Ok(Number(1.)),
+                "HEADERS_RECEIVED" => return Ok(Number(2.)),
+                "LOADING" => return Ok(Number(3.)),
+                "DONE" => return Ok(Number(4.)),
+                _ => {}
+            }
+        }
+        if tag == "#request" {
+            if key == "clone" {
+                return Ok(Builtin("web:requestClone"));
+            }
+            if let Some(value) = self.request_property(i, key) {
+                return Ok(value);
+            }
+        }
+        if tag == "#signal" && key == "throwIfAborted" {
+            return Ok(Builtin("web:checkAbort"));
+        }
+        if tag == "#controller" && key == "abort" {
+            return Ok(Builtin("web:abort"));
+        }
+        if tag == "#search" {
+            return Ok(match key {
+                "get" => Builtin("web:paramsGet"),
+                "getAll" => Builtin("web:paramsAll"),
+                "set" => Builtin("web:paramsSet"),
+                "append" => Builtin("web:paramsAppend"),
+                "delete" => Builtin("web:paramsDelete"),
+                "has" => Builtin("web:paramsHas"),
+                "toString" => Builtin("web:paramsString"),
+                _ => Undefined,
+            });
+        }
+        if matches!(tag, "#url" | "a" | "area") {
+            if key == "searchParams" && tag == "#url" {
+                if let Some(value) = self.node(i).values.get(key) {
+                    return Ok(value.clone());
+                }
+                let list = self.create("#search", "")?;
+                self.node_mut(list).parent = i;
+                self.node_mut(i).values.insert(key.into(), Host(list));
+                return Ok(Host(list));
+            }
+            if let Some(url) = self.link(i) {
+                let field = match key {
+                    "protocol" => format!("{}:", url.scheme()),
+                    "origin" => url.origin().ascii_serialization(),
+                    "hostname" => url.host_str().unwrap_or_default().into(),
+                    "host" => url[url::Position::BeforeHost..url::Position::AfterPort].into(),
+                    "port" => url.port().map(|n| n.to_string()).unwrap_or_default(),
+                    "pathname" => url.path().into(),
+                    "search" => url[url::Position::AfterPath..url::Position::AfterQuery].into(),
+                    "hash" => url[url::Position::AfterQuery..].into(),
+                    "href" => url.to_string(),
+                    "toString" => return Ok(Builtin("web:urlString")),
+                    _ => String::new(),
+                };
+                if matches!(
+                    key,
+                    "href"
+                        | "origin"
+                        | "host"
+                        | "hostname"
+                        | "pathname"
+                        | "protocol"
+                        | "port"
+                        | "hash"
+                        | "search"
+                ) {
+                    return Ok(Text(field));
+                }
+            }
+        }
+        if let Some(value) = self.binary_member(i, key) {
+            return Ok(value);
+        }
+        if tag == "#bytes" {
+            if let Ok(index) = key.parse::<usize>() {
+                return Ok(self
+                    .bytes(i)
+                    .and_then(|b| b.get(index))
+                    .map_or(Undefined, |v| Number(*v as f64)));
+            }
+        }
+        if tag == "form" {
+            let child = self.find(i, |n| {
+                self.attr(n, "name") == Some(key)
+                    && matches!(
+                        self.node(n).tag.as_str(),
+                        "input" | "textarea" | "select" | "button"
+                    )
+            });
+            if child != 0 {
+                return Ok(Host(child));
+            }
+        }
         if let Some(value) = self.media_property(i, key) {
             return Ok(value);
         }
@@ -71,20 +261,6 @@ impl Host for Dom {
             return Ok(v.clone());
         }
         match i {
-            URL_API => {
-                return Ok(match key {
-                    "createObjectURL" => Builtin("web:createObjectURL"),
-                    "revokeObjectURL" => Builtin("web:revokeObjectURL"),
-                    _ => Undefined,
-                })
-            }
-            PROMISE => {
-                return Ok(match key {
-                    "resolve" => Builtin("web:resolve"),
-                    "reject" => Builtin("web:reject"),
-                    _ => Undefined,
-                })
-            }
             WINDOW => {
                 return Ok(match key {
                     "innerWidth" => Number(NET.with_borrow(|n| n.as_ref().unwrap().media.1 as f64)),
@@ -107,6 +283,7 @@ impl Host for Dom {
             }
             NAVIGATOR => {
                 return Ok(match key {
+                    "languages" => Builtin("web:languageList"),
                     "language" => Text("ru-RU".into()),
                     "onLine" => Bool(self.online),
                     "hardwareConcurrency" => Number(super::super::parallelism() as f64),
@@ -177,6 +354,7 @@ impl Host for Dom {
                 "#comment" => 8.,
                 _ => 1.,
             }),
+            "localName" if !node.tag.starts_with('#') => Text(node.tag.clone()),
             "tagName" | "nodeName" => Text(node.tag.to_ascii_uppercase()),
             "getBoundingClientRect" => Builtin("web:getBoundingClientRect"),
             "clientWidth" | "offsetWidth" | "clientHeight" | "offsetHeight" => {
@@ -187,7 +365,8 @@ impl Host for Dom {
             "text" if matches!(node.tag.as_str(), "script" | "option" | "a" | "title") => {
                 Text(self.text(i)?)
             }
-            "textContent" | "innerText" => Text(self.text(i)?),
+            "innerText" => Text(self.rendered_text(i)?),
+            "textContent" => Text(self.text(i)?),
             "ownerDocument" => {
                 if i == DOCUMENT {
                     Null
@@ -256,6 +435,7 @@ impl Host for Dom {
             "hasAttribute" => Builtin("web:hasAttribute"),
             "setAttribute" => Builtin("web:setAttribute"),
             "removeAttribute" => Builtin("web:removeAttribute"),
+            "insertBefore" => Builtin("web:insertBefore"),
             "appendChild" => Builtin("web:appendChild"),
             "removeChild" => Builtin("web:removeChild"),
             "remove" => Builtin("web:remove"),
@@ -268,9 +448,16 @@ impl Host for Dom {
             "send" if node.tag == "#socket" => Builtin("web:send"),
             "close" if matches!(node.tag.as_str(), "#socket" | "#stream") => Builtin("web:close"),
             "click" => Builtin("web:click"),
-            "preventDefault" if node.tag == "#event" => Builtin("web:preventDefault"),
-            "then" if node.tag == "#promise" => Builtin("web:then"),
-            "catch" if node.tag == "#promise" => Builtin("web:catch"),
+            "preventDefault" if matches!(node.tag.as_str(), "#event" | "#rejection") => {
+                Builtin("web:preventDefault")
+            }
+            "get" if node.tag == "#headers" => Builtin("web:headerGet"),
+            "clone" if node.tag == "#response" => Builtin("web:responseClone"),
+            "getReader" if node.tag == "#body" => Builtin("web:getReader"),
+            "read" if node.tag == "#reader" => Builtin("web:read"),
+            "releaseLock" if node.tag == "#reader" => Builtin("web:releaseLock"),
+
+            "fill" if node.tag == "#bytes" => Builtin("web:fillBytes"),
             "json" if node.tag == "#response" => Builtin("web:responseJson"),
             "text" if node.tag == "#response" => Builtin("web:responseText"),
             _ if node.tag == "form" => js_node(self.find(i, |n| self.attr(n, "name") == Some(key))),
@@ -281,6 +468,42 @@ impl Host for Dom {
     fn set(&mut self, id: u32, key: &str, value: Js) -> Result<()> {
         let i = id % STYLE;
         self.dirty = true;
+        if id < STYLE
+            && matches!(self.node(i).tag.as_str(), "#url" | "a" | "area")
+            && matches!(key, "hash" | "search" | "pathname" | "hostname" | "port")
+        {
+            let mut url = self.link(i).ok_or("invalid URL")?;
+            let text = value.text()?;
+            match key {
+                "pathname" => url.set_path(&text),
+                "hash" => url.set_fragment(
+                    (!text.is_empty()).then_some(text.strip_prefix('#').unwrap_or(&text)),
+                ),
+                "search" => url.set_query(
+                    (!text.is_empty()).then_some(text.strip_prefix('?').unwrap_or(&text)),
+                ),
+                "port" => url
+                    .set_port(if text.is_empty() {
+                        None
+                    } else {
+                        Some(text.parse().map_err(|_| "invalid port")?)
+                    })
+                    .map_err(|_| "invalid port")?,
+                _ => url.set_host(Some(&text)).map_err(|e| e.to_string())?,
+            }
+            self.node_mut(i)
+                .attrs
+                .insert("href".into(), json!(url.to_string()));
+            return Ok(());
+        }
+        if id < STYLE && self.node(i).tag == "#bytes" {
+            if let Ok(index) = key.parse::<usize>() {
+                if let Some(byte) = self.bytes_mut(i).and_then(|b| b.get_mut(index)) {
+                    *byte = (value.number()?.trunc().rem_euclid(256.)) as u8;
+                }
+                return Ok(());
+            }
+        }
         if id < STYLE && self.media_set(i, key, &value)? {
             return Ok(());
         }
@@ -341,7 +564,21 @@ impl Host for Dom {
             {
                 self.set_text(i, value.text()?)?
             }
-            (_, "textContent" | "innerText") => self.set_text(
+            (_, "innerText") => {
+                let text = value.text()?.replace("\r\n", "\n").replace('\r', "\n");
+                self.clear(i);
+                for (index, line) in text.split('\n').enumerate() {
+                    if index > 0 {
+                        let br = self.create("br", "")?;
+                        self.append(i, br)?;
+                    }
+                    if !line.is_empty() {
+                        let child = self.create("#text", line)?;
+                        self.append(i, child)?;
+                    }
+                }
+            }
+            (_, "textContent") => self.set_text(
                 i,
                 if value == Null {
                     String::new()
@@ -383,8 +620,8 @@ impl Host for Dom {
             }
             (
                 _,
-                "id" | "className" | "value" | "name" | "href" | "src" | "type" | "title" | "rel"
-                | "style",
+                "id" | "className" | "value" | "name" | "href" | "src" | "action" | "type"
+                | "title" | "rel" | "style",
             ) => {
                 let key = if key == "className" { "class" } else { key };
                 self.node_mut(i)
@@ -437,6 +674,33 @@ impl Host for Dom {
                         let v = Text(value.trim().into());
                         self.node_mut(result).values.insert(key.into(), v.clone());
                         self.node_mut(result).values.insert(camel, v);
+                    }
+                }
+                for axis in ["padding", "margin"] {
+                    let shorthand = self
+                        .node(result)
+                        .values
+                        .get(axis)
+                        .cloned()
+                        .unwrap_or_else(|| Text("0px".into()))
+                        .text()?;
+                    let tokens: Vec<_> = shorthand.split_ascii_whitespace().collect();
+                    if tokens.is_empty() {
+                        continue;
+                    }
+                    for (n, part) in ["Top", "Right", "Bottom", "Left"].iter().enumerate() {
+                        let side = format!("{axis}{part}");
+                        let fallback = tokens
+                            .get(n)
+                            .or_else(|| tokens.get(n % 2))
+                            .unwrap_or(&tokens[0]);
+                        self.node_mut(result).values.entry(side).or_insert_with(|| {
+                            Text(if *fallback == "0" {
+                                "0px".into()
+                            } else {
+                                fallback.to_string()
+                            })
+                        });
                     }
                 }
                 Host(result)
@@ -540,7 +804,7 @@ impl Host for Dom {
                 self.dirty = true;
                 Undefined
             }
-            "appendChild" | "removeChild" => {
+            "appendChild" | "insertBefore" | "removeChild" => {
                 let Host(child) = first else {
                     return Err("expected node".into());
                 };
@@ -553,7 +817,24 @@ impl Host for Dom {
                     }
                     self.detach(child);
                 } else {
-                    self.append(i, child)?
+                    if let ("insertBefore", Some(Host(reference))) = (name, args.get(1)) {
+                        if *reference >= STYLE || self.node(*reference).parent != i {
+                            return Err("NotFoundError".into());
+                        }
+                        if *reference == child {
+                            return Ok(first);
+                        }
+                        self.append(i, child)?;
+                        let children = &mut self.node_mut(i).children;
+                        let at = children
+                            .iter()
+                            .position(|v| v == reference)
+                            .ok_or("missing reference")?;
+                        children.pop();
+                        children.insert(at, child);
+                    } else {
+                        self.append(i, child)?
+                    }
                 }
                 first
             }
@@ -620,6 +901,16 @@ impl Host for Dom {
                     Text(old)
                 }
             }
+            "jobError" => {
+                let kind = arg(args, 0)?;
+                if std::env::var_os("FROST_TRACE_ERRORS").is_some() {
+                    eprintln!("Glacier JS + microtask {kind}")
+                }
+                if self.logs.len() < 256 {
+                    self.logs.push(format!("microtask · {kind}"))
+                }
+                Undefined
+            }
             "log" => {
                 if self.logs.len() < 256 {
                     self.logs.push(
@@ -645,30 +936,43 @@ impl Host for Dom {
                     .insert("defaultPrevented".into(), Bool(true));
                 Undefined
             }
+            "mediaListen" | "mediaUnlisten" => {
+                let op = if name == "mediaListen" {
+                    "addEventListener"
+                } else {
+                    "removeEventListener"
+                };
+                return self.invoke(Some(i), op, &[Text("change".into()), first]);
+            }
             "addEventListener" | "removeEventListener" => {
+                let signal = match args.get(3) {
+                    Some(Host(signal))
+                        if *signal < STYLE && self.node(*signal).tag == "#signal" =>
+                    {
+                        Some(*signal)
+                    }
+                    _ => None,
+                };
+                if signal.is_some_and(|id| self.aborted(id).is_some()) {
+                    return Ok(Undefined);
+                }
                 let key = (i, arg(args, 0)?);
                 if let Some(v @ Object(_)) = args.get(1) {
-                    let list = self.events.entry(key).or_default();
+                    let list = self.events.entry(key.clone()).or_default();
                     if name == "addEventListener" {
-                        if list.len() < 128 && !list.contains(v) {
-                            list.push(v.clone())
+                        if list.len() < 128 && !list.iter().any(|(callback, _)| callback == v) {
+                            if let Some(signal) = signal {
+                                self.observers
+                                    .entry(signal)
+                                    .or_default()
+                                    .push((key.clone(), v.clone()));
+                            }
+                            list.push((v.clone(), args.get(4).is_some_and(Js::truth)))
                         }
                     } else {
-                        list.retain(|x| x != v)
+                        list.retain(|(x, _)| x != v)
                     }
                 }
-                Undefined
-            }
-            "queueMicrotask" => {
-                if self.jobs.len() >= 1024 {
-                    return Err("job limit".into());
-                }
-                self.jobs.push_back(Job {
-                    continuation: None,
-                    callback: first,
-                    receiver: Undefined,
-                    args: vec![],
-                });
                 Undefined
             }
             "setTimeout" | "setInterval" | "requestAnimationFrame" => {
@@ -687,7 +991,6 @@ impl Host for Dom {
                     interval: (name == "setInterval")
                         .then_some(Duration::from_millis(delay.clamp(4, i32::MAX as u64))),
                     job: Job {
-                        continuation: None,
                         callback: first,
                         receiver: Host(WINDOW),
                         args: args.get(2..).unwrap_or_default().into(),
@@ -698,6 +1001,38 @@ impl Host for Dom {
             "clearTimeout" => {
                 let n = first.number()? as u32;
                 self.timers.retain(|t| t.id != n);
+                Undefined
+            }
+            "MessageChannel" => {
+                let channel = self.create("#channel", "")?;
+                let a = self.create("#port", "")?;
+                let b = self.create("#port", "")?;
+                self.ports.extend([(a, b), (b, a)]);
+                self.node_mut(channel)
+                    .values
+                    .extend([("port1".into(), Host(a)), ("port2".into(), Host(b))]);
+                Host(channel)
+            }
+            "portStart" | "portClose" | "portPost" => {
+                let Some(&peer) = self.ports.get(&i) else {
+                    return Ok(Undefined);
+                };
+                if name == "portClose" {
+                    self.ports.remove(&i);
+                    self.ports.remove(&peer);
+                    self.messages
+                        .retain(|(target, _)| *target != i && *target != peer);
+                } else if name == "portStart" {
+                    self.node_mut(i).values.insert("started".into(), Bool(true));
+                } else {
+                    if matches!(first, Host(_) | Object(_) | Builtin(_)) {
+                        return Err("TypeError: structured clone unsupported".into());
+                    }
+                    if self.messages.len() >= 256 {
+                        return Err("message queue limit".into());
+                    }
+                    self.messages.push_back((peer, first));
+                }
                 Undefined
             }
             "Event" => {
@@ -720,7 +1055,9 @@ impl Host for Dom {
                     .get("type")
                     .ok_or("missing event type")?
                     .text()?;
+                let size = self.jobs.len();
                 self.emit(i, &name, false, event);
+                self.urgent.extend(self.jobs.drain(size..));
                 Bool(self.node(event).values.get("defaultPrevented") != Some(&Bool(true)))
             }
             "WebSocket" | "EventSource" => {
@@ -772,62 +1109,221 @@ impl Host for Dom {
                 }
                 Undefined
             }
-            "resolve" | "reject" => {
-                if name == "resolve"
-                    && matches!(first,Host(key) if key<STYLE && self.node(key).tag=="#promise")
-                {
-                    return Ok(first);
-                }
-                let promise = self.create("#promise", "")?;
-                let result = if name == "resolve" {
-                    Ok(first)
+            "URL" => {
+                let text = arg(args, 0)?;
+                let url = if args.len() > 1 {
+                    let base = match &args[1] {
+                        Host(key) if *key < STYLE => self.link(*key).ok_or("invalid base")?,
+                        v => Url::parse(&v.text()?).map_err(|e| e.to_string())?,
+                    };
+                    base.join(&text)
                 } else {
-                    Err(first.text()?)
+                    Url::parse(&text)
+                }
+                .map_err(|e| e.to_string())?;
+                let id = self.create("#url", "")?;
+                self.node_mut(id)
+                    .attrs
+                    .insert("href".into(), json!(url.to_string()));
+                Host(id)
+            }
+            "urlString" => Text(self.link(i).ok_or("invalid URL")?.to_string()),
+            "paramsGet" | "paramsAll" | "paramsHas" | "paramsAppend" | "paramsSet"
+            | "paramsDelete" | "paramsString" => {
+                let parent = self.node(i).parent;
+                let mut url = self.link(parent).ok_or("invalid URL")?;
+                if name == "paramsString" {
+                    return Ok(Text(url.query().unwrap_or("").into()));
+                }
+                let key = arg(args, 0)?;
+                let mut pairs = url.query_pairs().into_owned().collect::<Vec<_>>();
+                let entries = pairs
+                    .iter()
+                    .filter(|(k, _)| *k == key)
+                    .map(|(_, v)| v.clone())
+                    .collect::<Vec<_>>();
+                match name {
+                    "paramsGet" => return Ok(entries.into_iter().next().map_or(Null, Text)),
+                    "paramsAll" => return Ok(Text(json!(entries).to_string())),
+                    "paramsHas" => return Ok(Bool(!entries.is_empty())),
+                    "paramsAppend" => pairs.push((key, arg(args, 1)?)),
+                    "paramsDelete" => pairs.retain(|(k, _)| *k != key),
+                    _ => {
+                        let index = pairs
+                            .iter()
+                            .position(|(k, _)| *k == key)
+                            .unwrap_or(pairs.len());
+                        pairs.retain(|(k, _)| *k != key);
+                        pairs.insert(index, (key, arg(args, 1)?))
+                    }
+                }
+                url.set_query(None);
+                if !pairs.is_empty() {
+                    url.query_pairs_mut().extend_pairs(pairs);
+                }
+                if url.as_str().len() > 1024 * 1024 {
+                    return Err("URL length limit".into());
+                }
+                self.node_mut(parent)
+                    .attrs
+                    .insert("href".into(), json!(url.to_string()));
+                Undefined
+            }
+            "languageList" => Text(
+                crate::ACCEPT_LANGUAGE
+                    .to_str()
+                    .unwrap_or("")
+                    .split_once(':')
+                    .map_or("", |(_, langs)| langs)
+                    .split(',')
+                    .map(|piece| piece.split(';').next().unwrap_or_default().trim())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            "Response" => {
+                let bytes = match first {
+                    Host(k) => self.bytes(k).ok_or("unsupported response body")?.to_owned(),
+                    Null | Undefined => vec![],
+                    other => other.text()?.into_bytes(),
                 };
-                self.resolve(promise, result)?;
+                if bytes.len() > 8 * 1024 * 1024 {
+                    return Err("response limit".into());
+                }
+                let code = match args.get(1) {
+                    None | Some(Undefined) => 200,
+                    Some(v) => v.number()? as u32,
+                };
+                if !(200..600).contains(&code) {
+                    return Err("invalid status".into());
+                }
+                let mut headers: Vec<(String, String)> =
+                    serde_json::from_str(&arg(args, 2)?).map_err(|e| e.to_string())?;
+                headers.retain(|(name, _)| {
+                    !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "set-cookie" | "set-cookie2"
+                    )
+                });
+                return self.response(code, bytes, headers);
+            }
+            "Blob" | "subarray" | "byteSlice" | "atob" | "btoa" | "decode" | "encode"
+            | "blobText" | "blobBuffer" | "TextEncoder" | "TextDecoder" | "TextDecoderStream"
+            | "TextEncoderStream" | "ReadableStream" | "enqueue" | "streamClose"
+            | "pipeThrough" | "streamRead" | "streamReader" | "controller" => {
+                return self.binary_operation(i, name, args)
+            }
+            "bytes" => {
+                let source = arg(args, 0)?;
+                self.byte_view(source.chars().map(|c| c as u8).collect())?
+            }
+            "fillBytes" => {
+                let byte = first.number()?.trunc().rem_euclid(256.) as u8;
+                let data = self.bytes_mut(i).ok_or("invalid receiver")?;
+                let offset = |n: f64| {
+                    if n < 0. {
+                        data.len().saturating_sub((-n) as usize)
+                    } else {
+                        (n as usize).min(data.len())
+                    }
+                };
+                let start = offset(args.get(1).map_or(Ok(0.), Js::number)?);
+                let end = offset(args.get(2).map_or(Ok(data.len() as f64), Js::number)?);
+                if start < end {
+                    data[start..end].fill(byte)
+                }
+                Host(i)
+            }
+            "headerGet" => {
+                let name = arg(args, 0)?.to_ascii_lowercase();
+                self.attr(i, &name).map_or(Null, |v| Text(v.into()))
+            }
+            "responseClone" => {
+                if self.body_locked(i) || self.node(i).values.get("bodyUsed") == Some(&Bool(true)) {
+                    return Err("TypeError: body unavailable".into());
+                }
+                let bytes = self.buffers.get(&i).ok_or("missing response body")?.clone();
+                let status = self.node(i).values["status"].number()? as u32;
+                let Host(headers) = self.node(i).values["headers"] else {
+                    return Err("missing headers".into());
+                };
+                let fields = self
+                    .node(headers)
+                    .attrs
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                    .collect();
+                return self.response(status, bytes, fields);
+            }
+            "getReader" => {
+                if self.node(i).values.get("locked") == Some(&Bool(true)) {
+                    return Err("TypeError: stream locked".into());
+                }
+                let reader = self.create("#reader", "")?;
+                self.node_mut(reader).parent = i;
+                self.node_mut(i).values.insert("locked".into(), Bool(true));
+                Host(reader)
+            }
+            "releaseLock" => {
+                let stream = self.node(i).parent;
+                if stream != 0 {
+                    self.node_mut(stream)
+                        .values
+                        .insert("locked".into(), Bool(false));
+                    self.node_mut(i).parent = 0;
+                }
+                Undefined
+            }
+            "read" => {
+                let stream = self.node(i).parent;
+                let promise = self.create("#promise", "")?;
+                if stream == 0 {
+                    self.resolve(promise, Err("TypeError: reader released".into()))?;
+                    return Ok(Host(promise));
+                }
+                let response = self.node(stream).parent;
+                let bytes = self.buffers.remove(&response).unwrap_or_default();
+                let chunk = self.create("#chunk", "")?;
+                self.node_mut(response)
+                    .values
+                    .insert("bodyUsed".into(), Bool(true));
+                self.node_mut(chunk)
+                    .values
+                    .insert("done".into(), Bool(bytes.is_empty()));
+                if !bytes.is_empty() {
+                    let view = self.byte_view(bytes)?;
+                    self.node_mut(chunk).values.insert("value".into(), view);
+                }
+                self.resolve(promise, Ok(Host(chunk)))?;
                 Host(promise)
             }
-            "fetch" => {
-                if args.len() != 1 {
-                    return Err("fetch options unsupported".into());
-                }
-                let promise = self.create("#promise", "")?;
-                match super::super::transfer(
-                    &arg(args, 0)?,
-                    "GET",
-                    b"",
-                    super::super::Resource::Fetch,
-                    super::super::Mode::SameOrigin,
-                    &[],
-                )
-                .ok()
-                {
-                    Some((code, body, _)) => {
-                        let response = self.create("#response", "")?;
-                        self.buffers.insert(response, body);
-                        self.node_mut(response)
-                            .values
-                            .insert("bodyUsed".into(), Bool(false));
-                        self.node_mut(response)
-                            .values
-                            .insert("status".into(), Number(code as f64));
-                        self.node_mut(response)
-                            .values
-                            .insert("ok".into(), Bool((200..300).contains(&code)));
-                        self.node_mut(promise)
-                            .values
-                            .insert("result".into(), Host(response));
-                    }
-                    None => {
-                        self.node_mut(promise)
-                            .values
-                            .insert("error".into(), Text("fetch rejected".into()));
+            "Uint8Array" => {
+                let data = match first {
+                    Host(k) => self.bytes(k).ok_or("expected ArrayBuffer")?.to_owned(),
+                    Undefined => vec![],
+                    Number(n) if (0.0..=1048576.).contains(&n) => vec![0; n as usize],
+                    _ => return Err("invalid byte length".into()),
+                };
+                if let Host(key) = first {
+                    if self.node(key).tag == "#arraybuffer" {
+                        let offset = args.get(1).map_or(Ok(0.), Js::number)? as usize;
+                        let length = args
+                            .get(2)
+                            .map_or(Ok((data.len().saturating_sub(offset)) as f64), Js::number)?
+                            as usize;
+                        return self.view(key, offset, length);
                     }
                 }
-                Host(promise)
+                self.byte_view(data)?
+            }
+            "XMLHttpRequest" | "xhrOpen" | "xhrSend" | "xhrAbort" | "xhrHeader"
+            | "xhrResponseHeader" => return self.xhr_operation(i, name, args),
+            "fetch" | "Request" | "requestClone" | "AbortController" | "abort" | "signalAny"
+            | "signalTimeout" | "signalAbort" | "checkAbort" => {
+                return self.request_operation(i, name, args)
             }
             "consume" => {
-                if self.node(i).tag != "#response"
+                if self.body_locked(i)
+                    || self.node(i).tag != "#response"
                     || self.node(i).values.get("bodyUsed") == Some(&Bool(true))
                 {
                     return Err("body already consumed".into());
@@ -839,7 +1335,7 @@ impl Host for Dom {
             }
             "responseText" => {
                 let promise = self.create("#promise", "")?;
-                if self.node(i).values.get("bodyUsed") == Some(&Bool(true)) {
+                if self.body_locked(i) || self.node(i).values.get("bodyUsed") == Some(&Bool(true)) {
                     self.resolve(promise, Err("response body already consumed".into()))?;
                     return Ok(Host(promise));
                 }
@@ -847,27 +1343,8 @@ impl Host for Dom {
                     .values
                     .insert("bodyUsed".into(), Bool(true));
                 let body = self.response_text(i);
-                self.node_mut(promise)
-                    .values
-                    .insert("result".into(), Text(body));
+                self.resolve(promise, Ok(Text(body)))?;
                 Host(promise)
-            }
-            "then" | "catch" => {
-                let target = self.create("#promise", "")?;
-                let (success, failure) = if name == "catch" {
-                    (Undefined, first)
-                } else {
-                    (first, args.get(1).cloned().unwrap_or(Undefined))
-                };
-                self.subscribe(
-                    i,
-                    Reaction {
-                        success,
-                        failure,
-                        target,
-                    },
-                )?;
-                Host(target)
             }
             _ => return Err(format!("unsupported operation {name}")),
         })

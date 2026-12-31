@@ -1,5 +1,6 @@
 use super::Result;
 
+#[derive(Clone)]
 pub struct Lexer<'a> {
     src: &'a str,
     rest: &'a str,
@@ -22,6 +23,29 @@ impl<'a> Lexer<'a> {
         self.src[start..self.offset() - len].contains(['\n', '\r', '\u{2028}', '\u{2029}'])
     }
 
+    /// Scan the literal after a backtick or a substitution's closing brace.
+    /// Expression parsing handles all nested delimiters.
+    pub fn template_chunk(&mut self) -> Result<(Vec<u16>, bool)> {
+        let mut chars = self.rest.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '`' | '$' if c == '`' || matches!(chars.peek(), Some((_, '{'))) => {
+                    let chunk = &self.rest[..i];
+                    let tail = c == '`';
+                    self.rest = &self.rest[i + if tail { 1 } else { 2 }..];
+                    return Ok((
+                        decode_units(&chunk.replace("\r\n", "\n").replace('\r', "\n"))?,
+                        tail,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Err("unterminated template".into())
+    }
     pub fn next(&mut self) -> Result<&'a str> {
         loop {
             self.rest = self
@@ -50,6 +74,21 @@ impl<'a> Lexer<'a> {
             end = s
                 .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
                 .unwrap_or(s.len());
+        } else if ch == '0'
+            && matches!(
+                s.as_bytes().get(1),
+                Some(b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
+            )
+        {
+            let radix = match s.as_bytes()[1].to_ascii_lowercase() {
+                b'x' => 16,
+                b'o' => 8,
+                _ => 2,
+            };
+            end = 2 + s[2..].chars().take_while(|c| c.is_digit(radix)).count();
+            if end == 2 {
+                return Err("invalid radix literal".into());
+            }
         } else if ch.is_ascii_digit()
             || (ch == '.' && s.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
         {
@@ -90,8 +129,8 @@ impl<'a> Lexer<'a> {
             }
         } else {
             for op in [
-                "===", "!==", ">>>", "**=", "=>", "==", "!=", "&&", "||", "++", "--", "<=", ">=",
-                "+=", "-=", "*=", "/=", "%=", "**", "<<", ">>",
+                "...", "===", "!==", ">>>", "**=", "=>", "==", "!=", "&&", "||", "++", "--", "<=",
+                ">=", "+=", "-=", "*=", "/=", "%=", "**", "<<", ">>",
             ] {
                 if s.starts_with(op) {
                     end = op.len();
@@ -109,7 +148,11 @@ pub fn string(token: &str) -> Result<String> {
 }
 
 pub fn string_units(token: &str) -> Result<Vec<u16>> {
-    let mut chars = token[1..token.len() - 1].chars().peekable();
+    decode_units(&token[1..token.len() - 1])
+}
+
+fn decode_units(raw: &str) -> Result<Vec<u16>> {
+    let mut chars = raw.chars().peekable();
     let mut units = Vec::new();
     while let Some(c) = chars.next() {
         if c != '\\' {
