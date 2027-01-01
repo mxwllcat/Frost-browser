@@ -6,6 +6,8 @@ pub enum Value {
     Null,
     Bool(bool),
     Number(f64),
+    BigInt(i128),
+    Symbol(usize),
     Text(String),
     Units(Vec<u16>),
     Object(usize),
@@ -15,10 +17,26 @@ pub enum Value {
 use Value::*;
 
 impl Value {
+    // Symbol keys occupy a separate key space. Escape ordinary strings
+    // starting with the sentinel to keep computed property keys distinct.
+    pub(crate) fn key(&self) -> Result<String> {
+        match self {
+            Symbol(i) => Ok(format!("\0symbol:{i}")),
+            _ => {
+                let mut key = self.text()?;
+                if key.starts_with('\0') {
+                    key.insert(0, '\0')
+                }
+                Ok(key)
+            }
+        }
+    }
+
     pub fn truth(&self) -> bool {
         match self {
             Undefined | Null => false,
             Bool(b) => *b,
+            BigInt(n) => *n != 0,
             Number(n) => *n != 0. && !n.is_nan(),
             Units(v) => !v.is_empty(),
             Text(s) => !s.is_empty(),
@@ -90,6 +108,7 @@ impl Value {
                     s
                 }
             }
+            BigInt(n) => n.to_string(),
             Number(n) => n.to_string(),
             Units(v) => String::from_utf16_lossy(v),
             Text(s) => s.clone(),
@@ -129,6 +148,31 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value> {
                 _ => x >= y,
             }));
         }
+    }
+    if let (BigInt(x), BigInt(y)) = (&a, &b) {
+        let n = match op {
+            "<" => return Ok(Bool(x < y)),
+            ">" => return Ok(Bool(x > y)),
+            "<=" => return Ok(Bool(x <= y)),
+            ">=" => return Ok(Bool(x >= y)),
+            "==" | "===" => return Ok(Bool(x == y)),
+            "!=" | "!==" => return Ok(Bool(x != y)),
+            "+" => x.checked_add(*y),
+            "-" => x.checked_sub(*y),
+            "*" => x.checked_mul(*y),
+            "/" => x.checked_div(*y),
+            "%" => x.checked_rem(*y),
+            "**" => u32::try_from(*y).ok().and_then(|n| x.checked_pow(n)),
+            "&" => Some(x & y),
+            "|" => Some(x | y),
+            "^" => Some(x ^ y),
+            "<<" => u32::try_from(*y).ok().and_then(|n| x.checked_shl(n)),
+            ">>" => u32::try_from(*y).ok().and_then(|n| x.checked_shr(n)),
+            _ => return Err("invalid BigInt operation".into()),
+        };
+        return n
+            .map(BigInt)
+            .ok_or("BigInt range or division by zero".into());
     }
     match op {
         "===" | "!==" => return Ok(Bool((a == b) == (op == "==="))),
@@ -199,12 +243,58 @@ pub fn builtin(name: &str, args: &[Value]) -> Result<Value> {
         }),
         "Number" => Number(if args.is_empty() { 0. } else { x.number()? }),
         "Boolean" => Bool(x.truth()),
+        "round" => {
+            let n = x.number()?;
+            Number(if n < 0. && n >= -0.5 {
+                -0.
+            } else if n - n.floor() >= 0.5 {
+                n.ceil()
+            } else {
+                n.floor()
+            })
+        }
+        "max" | "min" => {
+            let max = name == "max";
+            let mut selected = if max {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+            for a in args {
+                let n = a.number()?;
+                if n.is_nan() {
+                    selected = n;
+                    break;
+                }
+                if (if max { n > selected } else { n < selected })
+                    || n == 0. && selected == 0. && n.is_sign_positive() == max
+                {
+                    selected = n
+                }
+            }
+            Number(selected)
+        }
+        "log" => Number(x.number()?.ln()),
+        "log2" => Number(x.number()?.log2()),
+        "exp" => Number(x.number()?.exp()),
+        "sin" => Number(x.number()?.sin()),
+        "cos" => Number(x.number()?.cos()),
+        "imul" => Number(
+            uint(x.number()?).wrapping_mul(uint(args.get(1).unwrap_or(&Undefined).number()?)) as i32
+                as f64,
+        ),
         "floor" => Number(x.number()?.floor()),
         "ceil" => Number(x.number()?.ceil()),
         "abs" => Number(x.number()?.abs()),
         "trunc" => Number(x.number()?.trunc()),
         "sqrt" => Number(x.number()?.sqrt()),
         "pow" => binary("**", x.clone(), args.get(1).cloned().unwrap_or(Undefined))?,
+        "Number.isNaN" => Bool(matches!(x,Number(n) if n.is_nan())),
+        "Number.isFinite" => Bool(matches!(x,Number(n) if n.is_finite())),
+        "Number.isInteger" => Bool(matches!(x,Number(n) if n.fract()==0.)),
+        "Number.isSafeInteger" => {
+            Bool(matches!(x,Number(n) if n.fract()==0.&&n.abs()<9007199254740992.))
+        }
         "isNaN" => Bool(x.number()?.is_nan()),
         "isFinite" => Bool(x.number()?.is_finite()),
         _ => return Err(format!("unsupported builtin {name}")),

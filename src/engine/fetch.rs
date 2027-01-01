@@ -12,6 +12,7 @@ pub(super) struct FetchRequest {
     pub fields: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub mode: Mode,
+    pub module: bool,
     pub signal: u32,
 }
 
@@ -80,7 +81,11 @@ impl FetchJob {
                         &req.path,
                         &req.method,
                         &req.body,
-                        Resource::Fetch,
+                        if req.module {
+                            Resource::Script
+                        } else {
+                            Resource::Fetch
+                        },
                         req.mode,
                         &req.fields,
                     )
@@ -107,6 +112,7 @@ impl FetchRequest {
             fields: vec![],
             mode: Mode::Anonymous,
             signal: 0,
+            module: false,
         }
     }
 }

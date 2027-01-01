@@ -227,6 +227,35 @@ impl Dom {
                     job.thread.join().map_err(|_| "network worker failed")?;
                 self.logs.append(&mut logs);
                 let (status, bytes, headers) = response?;
+                if self.node(id).tag == "#moduleTask" {
+                    if status != 200 {
+                        return Err(format!("module HTTP {status}"));
+                    }
+                    let mime = headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                        .map(|(_, v)| {
+                            v.split(';')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase()
+                        })
+                        .unwrap_or_default();
+                    if !matches!(
+                        mime.as_str(),
+                        "text/javascript"
+                            | "application/javascript"
+                            | "text/ecmascript"
+                            | "application/ecmascript"
+                            | "application/x-javascript"
+                    ) {
+                        return Err("invalid module MIME type".into());
+                    }
+                    return String::from_utf8(bytes)
+                        .map(Text)
+                        .map_err(|_| "invalid module UTF-8".into());
+                }
                 let answer = self.response(status, bytes, headers)?;
                 if let Host(node) = answer {
                     let url = self.node(id).data.clone();
@@ -465,6 +494,15 @@ impl Dom {
         }
         self.request_data.insert(id, req);
         Ok(Host(id))
+    }
+    pub(super) fn load_module(&mut self, url: String) -> Result<Js> {
+        let target = super::super::modules::resolve(&self.url, &url)?;
+        let mut req = FetchRequest::get(target.to_string());
+        req.module = true;
+        req.mode = Mode::SameOrigin;
+        let token = self.create("#moduleTask", "")?;
+        self.receive_request(req, token)?;
+        Ok(Host(token))
     }
     fn receive_request(&mut self, req: FetchRequest, promise: u32) -> Result<()> {
         if req.signal != 0 {

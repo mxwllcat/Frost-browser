@@ -104,7 +104,7 @@ fn prototype_and_exception_flow() {
 fn classic_script_bindings() {
     assert_eq!(js("function set(){y=8} set(); y"), "8");
     assert!(execute(&parse("x=x").unwrap()).is_err());
-    assert!(parse("'use strict'; missing=1").is_err());
+    assert!(execute(&parse("'use strict'; missing=1").unwrap()).is_err());
     assert!(execute(&parse("let a=1; try{throw 0}finally{a=3}").unwrap()).is_err());
 }
 
@@ -305,4 +305,277 @@ fn template_literals_in_async_expressions() {
     vm.script(&code).unwrap();
     vm.checkpoint().unwrap();
     assert_eq!(vm.script(&check).unwrap().text().unwrap(), "v0:7:1");
+}
+
+#[test]
+fn promises_consume_iterators_in_order_and_reject_abrupt_steps() {
+    let code = parse(
+        r#"
+    let mark='', secret={};
+    const values={
+        [Symbol.iterator](){
+            let i=0;
+            return {next(){i++;return {value:Promise.resolve(i),done:i>2}}}
+        }
+    };
+    (async()=>{
+        mark+=(await Promise.all(values)).join('/');
+        const bad={[Symbol.iterator](){return {next(){throw secret}}}};
+        try{await Promise.race(bad)}catch(e){mark+=':'+String(e===secret)}
+        try{await Promise.any({[Symbol.iterator]:null})}catch(e){mark+=':'+e.name}
+    })();
+    "#,
+    )
+    .unwrap();
+    let query = parse("mark").unwrap();
+    let mut vm = glacier_js::Vm::new(&code, ());
+    vm.script(&code).unwrap();
+    vm.checkpoint().unwrap();
+    assert_eq!(
+        vm.script(&query).unwrap().text().unwrap(),
+        "1/2:true:TypeError"
+    );
+}
+
+#[test]
+fn modules_default_namespace_and_live_aliases() {
+    let source = glacier_js::parse_module(
+        "export let n=2;export function inc(){n++} export default ()=>n",
+        500,
+    )
+    .unwrap();
+    let main = glacier_js::parse_module(
+        "import read,* as ns from './dep.js'; ns.inc(); export const result=read()+ns.n;",
+        500,
+    )
+    .unwrap();
+    let check = glacier_js::parse_module(
+        "import {result}from './main.js';if(result!==6)throw 'wrong binding'",
+        500,
+    )
+    .unwrap();
+    let mut vm = glacier_js::Vm::new(&source, ());
+    let a = vm
+        .module(&source, "https://demo.invalid/dep.js", &[])
+        .unwrap();
+    let b = vm
+        .module(&main, "https://demo.invalid/main.js", &[a])
+        .unwrap();
+    vm.module(&check, "https://demo.invalid/check.js", &[b])
+        .unwrap();
+}
+
+#[test]
+fn control_flow_in_bundles() {
+    assert_eq!(
+        js("let n=0;exit:if(true){for(let i=0;i<5;i++){if(i===2)break exit;n+=i}}n"),
+        "1"
+    );
+    assert_eq!(js("let x=''; for(let i=0;i<4;i++){switch(i){case 0:continue;case 1:x+='a';case 2:x+='b';break;default:x+='c'}}x"),"abbc");
+    assert_eq!(js("let k=0,v;let a=null;v=a?.[k++].x??(k+=2,k*3);v+k"), "8");
+    assert_eq!(
+        js("function f({x:y=8,...rest},z=3){return y+z+rest.q} f({q:2})"),
+        "13"
+    );
+    assert_eq!(
+        js("let a={set x(v){this.y=v*2},get x(){return this.y}};a.x=9;a.x"),
+        "18"
+    );
+    assert_eq!(js("let n=1; do {n+=1}while(n<3); n"), "3");
+    assert_eq!(js("let n=4n; (n+2n)**3n"), "216");
+    assert_eq!(js(r#"let p=/[a/b]+/gi; p.test('B/a') && p.lastIndex"#), "3");
+    assert_eq!(js("class A{value=1;add(x){this.value+=x}}class B extends A{bump(){super.add(3)}}let x=new B();x.bump();x.value"),"4");
+}
+
+#[test]
+fn keyed_collections_keep_identity_and_order() {
+    assert_eq!(
+        js(r#"
+        const key={},weak=new WeakSet([key]), memo=new WeakMap();
+        const table=new Map([[key,4],[NaN,7]]);
+        memo.set(key,table);
+        let trace='';
+        table.forEach((v,k)=>{trace+=v;if(k===key)table.set('end',8)});
+        const seen=new Set([1,1,3]);
+        trace+='/'+Array.from(seen).join(',')+'/'+memo.get(key).get(NaN);
+        weak.delete(key);
+        trace+'/'+weak.has(key)+'/'+table.size;
+    "#),
+        "478/1,3/7/false/3"
+    );
+}
+#[test]
+fn regex_matches_and_property_copy() {
+    assert_eq!(
+        js(
+            r#"const a={};Object.assign(a,{val:'a2b3'});a.val.match(new RegExp('[0-9]','g')).join('-')+'/'+Object.prototype.hasOwnProperty.call(a,'val')"#
+        ),
+        "2-3/true"
+    );
+}
+#[test]
+fn bundles_keep_temporary_and_retained_syntax_separate() {
+    let body = "x+=1;".repeat(18000);
+    let code = format!("function make(x){{{body}return ()=>x}} make(2)()");
+    let first = glacier_js::parse_limited(&code, 100_000).unwrap();
+    assert!(first.node_count() < 50);
+    assert!(first.peak_nodes > 48_000);
+    let second = glacier_js::parse_limited(&code, first.peak_nodes + 1).unwrap();
+    assert_eq!(execute(&second).unwrap(), "18002");
+}
+
+#[test]
+fn cyclic_modules_share_hoisted_functions_and_live_bindings() {
+    use glacier_js::{parse_module, Vm};
+    let root = parse("let total=0").unwrap();
+    let a=parse_module("import {read} from './b';export let n=7; export function value(){return n} total=read(); n++;total+=read()",500).unwrap();
+    let b = parse_module(
+        "import {value} from './a';export function read(){return value()}",
+        500,
+    )
+    .unwrap();
+    let mut vm = Vm::new(&root, ());
+    vm.script(&root).unwrap();
+    let record = vm.instantiate_module(&a, "https://demo.invalid/a").unwrap();
+    let dep = vm
+        .module(&b, "https://demo.invalid/b", &[record.exports()])
+        .unwrap();
+    vm.evaluate_module(record, &a, "https://demo.invalid/a", &[dep])
+        .unwrap();
+    assert_eq!(
+        vm.script(&parse("total").unwrap())
+            .unwrap()
+            .number()
+            .unwrap(),
+        15.
+    );
+}
+#[test]
+fn async_first_statement_preserves_hoisted_functions() {
+    let code=parse("let read=0;async function run(){const x=await Promise.resolve(6);function f(){return x}read=f()}run()").unwrap();
+    let query = parse("read").unwrap();
+    let mut vm = glacier_js::Vm::new(&code, ());
+    vm.script(&code).unwrap();
+    vm.checkpoint().unwrap();
+    assert_eq!(vm.script(&query).unwrap().number().unwrap(), 6.);
+}
+
+#[test]
+fn deferred_module_functions_retain_import_meta() {
+    let source = format!(
+        "export function read(){{{}return import.meta.url}}",
+        "let x=2;".to_string() + &"x++;".repeat(9300)
+    );
+    let module = glacier_js::parse_module(&source, 60_000).unwrap();
+    let main = glacier_js::parse_module("import {read} from './mod';answer=read()", 100).unwrap();
+    let init = parse("let answer").unwrap();
+    let check = parse("answer").unwrap();
+    let dynamic = glacier_js::CodeStore::default();
+    let mut vm = glacier_js::Vm::new(&init, ());
+    vm.dynamic = Some(&dynamic);
+    vm.script(&init).unwrap();
+    let bindings = vm.module(&module, "https://demo.invalid/mod", &[]).unwrap();
+    vm.module(&main, "https://demo.invalid/main", &[bindings])
+        .unwrap();
+    assert_eq!(
+        vm.script(&check).unwrap().text().unwrap(),
+        "https://demo.invalid/mod"
+    )
+}
+
+#[test]
+fn array_insert_delete_and_same_value_zero() {
+    assert_eq!(js("let a=[3,4]; a.unshift(1,2); let n=a.shift(); [n,a.indexOf(3),a.slice(-2).join(','),[NaN].includes(NaN)].join('/')"),"1/1/3,4/true")
+}
+
+#[test]
+fn hoisting_does_not_depend_on_the_taken_branch() {
+    assert_eq!(
+        js("function f(){let value=name; if(false){var name=42}return value}String(f())"),
+        "undefined"
+    );
+}
+
+#[test]
+fn utf16_positions_and_array_accumulators() {
+    assert_eq!(js("let s=String.fromCodePoint(128512);[s.length,s.charCodeAt(0),s.codePointAt(0),[1,2,3].reduce((a,b)=>a+b),[1,2,3].reduceRight((a,b)=>a-b,8)].join('/')"),"2/55357/128512/6/2")
+}
+
+#[test]
+fn sort_is_stable_and_own_keys_distinguish_symbols() {
+    assert_eq!(js("const k=Symbol.for('a');let obj={a:1,b:2,[k]:4};[Symbol.keyFor(k),Object.entries(obj).length,Object.getOwnPropertyNames(obj).join('-'),Object.getOwnPropertySymbols(obj)[0]===k,[3,1,2].sort((a,b)=>a-b).join('')].join('/')"),"a/2/a-b/true/123")
+}
+
+#[test]
+fn uri_escapes_reserve_delimiters_and_reject_malformed_utf8() {
+    assert_eq!(js("let bad=false;try{decodeURI('%80')}catch(e){bad=e instanceof URIError};[encodeURIComponent('a/b Я'),decodeURI('%3f%20%2F'),bad].join('/')"),"a%2Fb%20%D0%AF/%3f %2F/true")
+}
+#[test]
+fn promise_combinators_observe_overrides_and_throwing_accessors() {
+    let source = parse(
+        r#"
+        let trace='', before=Promise.resolve;
+        Promise.resolve=function(v){trace+=v;return before.call(this,v)};
+        Promise.all([1,2]).then(v=>trace+=v.join(''));
+        Object.defineProperty(Promise,'resolve',{get(){throw 42}});
+        Promise.race([]).catch(v=>trace+='!'+v);
+    "#,
+    )
+    .unwrap();
+    let query = parse("trace").unwrap();
+    let mut vm = glacier_js::Vm::new(&source, ());
+    vm.script(&source).unwrap();
+    vm.checkpoint().unwrap();
+    assert_eq!(vm.script(&query).unwrap().text().unwrap(), "12!4212");
+}
+
+#[test]
+fn keyed_collection_weak_keys_and_value_identity() {
+    assert_eq!(js("let set=new WeakSet();let outcome;try{set.add('x')}catch(e){outcome=e instanceof TypeError}outcome && !set.has('x')"),"true")
+}
+
+#[test]
+fn await_and_then_do_not_reassimilate_the_fulfilled_object() {
+    let source = parse(
+        r#"
+    let count=0,value={get then(){count++;return undefined}};
+    Promise.resolve(value).then().then(()=>{count+=10});
+    "#,
+    )
+    .unwrap();
+    let result = parse("count").unwrap();
+    let mut vm = glacier_js::Vm::new(&source, ());
+    vm.script(&source).unwrap();
+    vm.checkpoint().unwrap();
+    assert_eq!(vm.script(&result).unwrap(), glacier_js::Value::Number(11.))
+}
+
+#[test]
+fn arrays_inherit_late_accessors_and_promise_combinators_observe_them() {
+    let source = parse(
+        r#"
+        const marker={}; let result=false;
+        Object.defineProperty(Array.prototype,'then',{get(){throw marker},configurable:true});
+        const p=Promise.all([]);
+        delete Array.prototype.then;
+        p.catch(e=>result=e===marker);
+    "#,
+    )
+    .unwrap();
+    let check = parse("result").unwrap();
+    let mut vm = glacier_js::Vm::new(&source, ());
+    vm.script(&source).unwrap();
+    vm.checkpoint().unwrap();
+    assert_eq!(vm.script(&check).unwrap(), glacier_js::Value::Bool(true))
+}
+
+#[test]
+fn escaped_member_names_work_at_every_position() {
+    assert_eq!(js(r#"let o={a\u{62}c:4};o.\u0061\u0062c+=2;o.abc"#), "6");
+    assert!(parse(r#"x.\u0030bad"#).is_err());
+}
+
+#[test]
+fn arrays_resize_by_truncating_elements_and_preserve_holes() {
+    assert_eq!(js("let a=[3,2,1];a.length=1;a.length=4;[a.length,a[0],1 in a,a.includes(undefined)].join('-')"),"4-3-false-true")
 }

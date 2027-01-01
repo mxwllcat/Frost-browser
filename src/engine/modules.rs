@@ -16,9 +16,11 @@ pub(super) struct Graph {
     roots: Vec<usize>,
     waiting: Vec<(usize, Script)>,
     by_url: HashMap<Url, usize>,
+    pub(super) syntax: HashMap<usize, usize>,
+    pub(super) node_count: usize,
 }
 
-fn resolve(base: &Url, specifier: &str) -> Result<Url, String> {
+pub(super) fn resolve(base: &Url, specifier: &str) -> Result<Url, String> {
     if !["./", "../", "/"]
         .iter()
         .any(|prefix| specifier.starts_with(prefix))
@@ -84,16 +86,27 @@ impl Graph {
                 let base = graph.entries[index].url.clone();
                 let result = (|| -> Result<(), String> {
                     let source = script.load(queue)?;
-                    if *used + source.len() > 8 * 1024 * 1024 {
+                    if *used + source.len() > 28 * 1024 * 1024 {
                         return Err("module bytes limit".into());
                     }
                     *used += source.len();
                     // The pre-scan uses the JS grammar, so commented or
                     // stringified imports cannot issue requests.
-                    let module = glacier_js::parse_module(&source, 200_000)?;
+                    let module = glacier_js::parse_module(
+                        &source,
+                        glacier_js::document_node_limit(source.len(), 0),
+                    )?;
                     if module.imports.len() > 128 {
                         return Err("module fanout limit".into());
                     }
+                    // The syntax pass already gave the exact cost including
+                    // the compact representation of deferred function bodies.
+                    let count = module.node_count();
+                    if graph.node_count + count > glacier_js::DOCUMENT_NODES {
+                        return Err("module tree budget".into());
+                    }
+                    graph.node_count += count;
+                    graph.syntax.insert(sources.len(), module.peak_nodes);
                     let mut imports = vec![];
                     for request in &module.imports {
                         if graph.entries.len() >= 256 || depth >= 32 {
@@ -109,7 +122,7 @@ impl Graph {
                     Ok(())
                 })();
                 if let Err(e) = result {
-                    graph.entries[index].source = Err(e)
+                    graph.entries[index].source = Err(format!("{} · {e}", base.path()))
                 }
             }
             depth += 1;
@@ -163,19 +176,21 @@ impl Graph {
         if let Some(item) = cache.get(&i) {
             return item.clone();
         }
-        cache.insert(i, Err("cyclic dependencies unsupported".into()));
         let current = &self.entries[i];
         let result = (|| {
             let code = programs[*current.source.as_ref().map_err(Clone::clone)?]
                 .as_ref()
-                .map_err(Clone::clone)?;
+                .map_err(|msg| format!("{} · {msg}", current.url.path()))?;
+            let record = vm.instantiate_module(code, current.url.as_str())?;
+            cache.insert(i, Ok(record.exports()));
             let deps = current
                 .imports
                 .iter()
                 .map(|&j| self.visit(j, vm, programs, cache))
                 .collect::<Result<Vec<_>, _>>()?;
             let _guard = ExecutionGuard::arm();
-            vm.module(code, current.url.as_str(), &deps)
+            vm.evaluate_module(record, code, current.url.as_str(), &deps)
+                .map_err(|why| format!("{} · {why}", current.url.path()))
         })();
         cache.insert(i, result.clone());
         result

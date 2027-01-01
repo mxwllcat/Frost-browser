@@ -5,7 +5,7 @@ type Outcome = std::result::Result<Value, Value>;
 
 #[derive(Default)]
 pub(super) struct Promise {
-    result: Option<Outcome>,
+    pub(super) result: Option<Outcome>,
     handled: bool,
     reactions: Vec<Reaction>,
 }
@@ -131,7 +131,7 @@ impl<'a, H: Host> Vm<'a, H> {
         );
         Object(id)
     }
-    fn iterator_result(&mut self, value: Value, done: bool) -> Value {
+    pub(super) fn iterator_result(&mut self, value: Value, done: bool) -> Value {
         self.object(ObjectData {
             fields: IndexMap::from([("value".into(), value), ("done".into(), Bool(done))]),
             ..Default::default()
@@ -191,6 +191,77 @@ impl<'a, H: Host> Vm<'a, H> {
         self.active.as_mut().unwrap().yielding = Some(value);
         Err("yield suspension".into())
     }
+    pub(super) fn delegate(&mut self, source: Id, env: usize) -> Result<Value> {
+        if self.active.is_none() {
+            return Err("yield outside generator".into());
+        }
+        let mut state = if self.frame_pc() == 0 {
+            let input = self.eval(source, env)?;
+            self.frame_step(1);
+            IteratorState {
+                source: input,
+                index: 0,
+                env: None,
+            }
+        } else {
+            self.active
+                .as_mut()
+                .unwrap()
+                .current()
+                .iterator
+                .take()
+                .ok_or("missing delegation state")?
+        };
+        let reply = if self.frame_pc() > 1 {
+            let outcome = self
+                .active
+                .as_mut()
+                .unwrap()
+                .resume
+                .take()
+                .ok_or("missing iterator result")?;
+            outcome.map_err(|reason| {
+                self.thrown = Some(reason);
+                "iterator rejected".to_string()
+            })?
+        } else {
+            Undefined
+        };
+        let (step, pending) = match self.frame_pc() {
+            1 | 4 => {
+                let record = if let Object(id) = state.source {
+                    if self.tasks.generators.contains_key(&id) {
+                        self.next_generator(id, reply)?
+                    } else {
+                        self.next_value(&mut state)?
+                    }
+                } else {
+                    self.next_value(&mut state)?
+                };
+                (2, self.assimilate(record)?)
+            }
+            2 => {
+                let value = self.field(&reply, "value");
+                if self.field(&reply, "done").truth() {
+                    return Ok(value);
+                }
+                (3, self.assimilate(value)?)
+            }
+            3 => {
+                self.frame_step(4);
+                let run = self.active.as_mut().unwrap();
+                run.current().iterator = Some(state);
+                run.yielding = Some(reply);
+                return Err("delegated yield".into());
+            }
+            _ => return Err("invalid generator state".into()),
+        };
+        self.frame_step(step);
+        let run = self.active.as_mut().unwrap();
+        run.current().iterator = Some(state);
+        run.waiting = Some(pending);
+        Err("delegation suspended".into())
+    }
     fn next_value(&mut self, iter: &mut IteratorState) -> Result<Value> {
         let index = iter.index;
         iter.index += 1;
@@ -224,9 +295,13 @@ impl<'a, H: Host> Vm<'a, H> {
         body: Id,
         asynchronous: bool,
         env: usize,
+        loop_id: usize,
     ) -> Result<Value> {
         let mut state = if self.frame_pc() == 0 {
-            let input = self.eval(source, env)?;
+            let mut input = self.eval(source, env)?;
+            if matches!(input,Object(i) if self.collections.contains_key(&i)) {
+                input = self.collection_values(input)?;
+            }
             self.frame_step(1);
             IteratorState {
                 source: input,
@@ -303,7 +378,7 @@ impl<'a, H: Host> Vm<'a, H> {
             if self.captures == saved && scope + 1 == self.scopes.len() {
                 self.scopes.truncate(scope)
             }
-            if self.returning.is_some() {
+            if self.loop_done(loop_id) {
                 break;
             }
             self.frame_step(1);
@@ -499,10 +574,8 @@ impl<'a, H: Host> Vm<'a, H> {
         if !failed {
             if let Object(other) = value {
                 if other == target {
-                    return self.settle(target, true, Text("TypeError: cyclic promise".into()));
-                }
-                if self.tasks.promises.contains_key(&other) {
-                    return self.watch(other, Reaction::Forward(target));
+                    let reason = self.error_value("TypeError", "cyclic promise");
+                    return self.settle(target, true, reason);
                 }
                 let then = match self.get_js(Object(other), "then") {
                     Ok(value) => value,
@@ -516,6 +589,13 @@ impl<'a, H: Host> Vm<'a, H> {
                         .enqueue(Reaction::Adopt(target, Object(other), then), Ok(Undefined));
                 }
             }
+        }
+        self.complete(target, failed, value)
+    }
+    // A missing handler forwards the settled value without reading then again.
+    fn complete(&mut self, target: usize, failed: bool, value: Value) -> Result<()> {
+        if self.tasks.promises[&target].result.is_some() {
+            return Ok(());
         }
         if failed {
             let kind = match value {
@@ -563,9 +643,9 @@ impl<'a, H: Host> Vm<'a, H> {
         self.settle(action.target, action.reject, value)?;
         Ok(Undefined)
     }
-    fn callable(&self, v: &Value) -> bool {
+    pub(super) fn callable(&self, v: &Value) -> bool {
         matches!(v, Builtin(_))
-            || matches!(v,Object(i) if self.objects[*i].closure.is_some()||self.tasks.functions.contains_key(i))
+            || matches!(v,Object(i) if self.objects[*i].closure.is_some()||self.tasks.functions.contains_key(i)||self.bound.contains_key(i))
     }
     fn resolve_pair(&mut self, target: usize, executor: Value, receiver: Value) -> Result<()> {
         if self.objects.len() > 199_990 {
@@ -608,6 +688,77 @@ impl<'a, H: Host> Vm<'a, H> {
         self.resolve_pair(target, executor, Undefined)?;
         Ok(Object(target))
     }
+    // Consume iterator results one at a time; a throwing getter must
+    // stop iteration before the next property or step is evaluated.
+    pub(super) fn iterable_values(
+        &mut self,
+        source: &Value,
+        array: bool,
+        map: &Value,
+    ) -> Result<Vec<Value>> {
+        let mut output = vec![];
+        let method = match source {
+            Object(_) => self.get_js(source.clone(), &Symbol(0).key()?)?,
+            _ => Undefined,
+        };
+        let mut iterator = None;
+        let mut chars = None;
+        let limit = match (source, method) {
+            (Object(id), Undefined) if self.objects[*id].length.is_some() => {
+                self.objects[*id].length.unwrap() as usize
+            }
+            (Object(id), Null | Undefined) if array => {
+                self.property(*id, "length").number().unwrap_or(0.) as usize
+            }
+            (Text(s), _) => {
+                chars = Some(s.chars());
+                s.chars().count()
+            }
+            (Host(i), _) => self.host.get(*i, "length")?.number()? as usize,
+            (Object(_), function) if self.callable(&function) => {
+                let iter = self.call(function, vec![], source.clone())?;
+                if !matches!(iter, Object(_) | Host(_)) {
+                    return self.raise("TypeError", "iterator is not an object");
+                }
+                let next = self.get_js(iter.clone(), "next")?;
+                if !self.callable(&next) {
+                    return self.raise("TypeError", "invalid iterator.next");
+                }
+                iterator = Some((iter, next));
+                4097
+            }
+            _ => return self.raise("TypeError", "expected iterable"),
+        };
+        if iterator.is_none() && limit > 4096 {
+            return Err("iteration limit".into());
+        }
+        for index in 0..limit {
+            let value = if let Some((iter, next)) = &iterator {
+                let step = self.call(next.clone(), vec![], iter.clone())?;
+                if !matches!(step, Object(_) | Host(_)) {
+                    return self.raise("TypeError", "invalid iterator result");
+                }
+                if self.get_js(step.clone(), "done")?.truth() {
+                    break;
+                }
+                self.get_js(step, "value")?
+            } else if let Some(chars) = &mut chars {
+                Text(chars.next().unwrap().to_string())
+            } else {
+                self.get_js(source.clone(), &index.to_string())?
+            };
+            if index >= 4096 {
+                return Err("iteration limit".into());
+            }
+            let value = if array && *map != Undefined {
+                self.call(map.clone(), vec![value, Number(index as f64)], Undefined)?
+            } else {
+                value
+            };
+            output.push(value)
+        }
+        Ok(output)
+    }
     pub(super) fn promise_method(
         &mut self,
         op: &str,
@@ -647,55 +798,41 @@ impl<'a, H: Host> Vm<'a, H> {
                 Ok(Object(id))
             }
             "arrayFrom" | "all" | "allSettled" | "race" | "any" => {
-                let len = match &first {
-                    Object(index) if self.objects[*index].length.is_some() => {
-                        self.objects[*index].length.unwrap() as usize
+                let resolve = if op == "arrayFrom" {
+                    Undefined
+                } else {
+                    let method =
+                        self.native_static("Promise", "resolve", Builtin("Promise.resolve"));
+                    match method {
+                        Ok(callback) if self.callable(&callback) => callback,
+                        Ok(_) => {
+                            let cause = self.error_value("TypeError", "resolve is not a function");
+                            let fail = self.pending();
+                            self.settle(fail, true, cause)?;
+                            return Ok(Object(fail));
+                        }
+                        Err(message) => {
+                            let cause = self.thrown.take().unwrap_or(Text(message));
+                            let fail = self.pending();
+                            self.settle(fail, true, cause)?;
+                            return Ok(Object(fail));
+                        }
                     }
-                    Object(index) if op == "arrayFrom" => {
-                        self.property(*index, "length").number().unwrap_or(0.) as usize
-                    }
-                    Text(s) => s.chars().count(),
-                    Host(index) => self.host.get(*index, "length")?.number()? as usize,
-                    _ if op == "arrayFrom" => return self.raise("TypeError", "expected iterable"),
-                    _ => {
-                        // Promise combinators report a failed iterator lookup by rejection.
+                };
+                let values = match self.iterable_values(&first, op == "arrayFrom", &second) {
+                    Ok(items) => items,
+                    Err(message) if op != "arrayFrom" && self.thrown.is_some() => {
+                        let cause = self.thrown.take().unwrap_or(Text(message));
                         let target = self.pending();
-                        let reason = self.object(ObjectData {
-                            fields: IndexMap::from([
-                                ("name".into(), Text("TypeError".into())),
-                                ("message".into(), Text("expected iterable".into())),
-                            ]),
-                            error: Some("TypeError"),
-                            ..Default::default()
-                        });
-                        self.settle(target, true, reason)?;
+                        self.settle(target, true, cause)?;
                         return Ok(Object(target));
                     }
+                    Err(e) => return Err(e),
                 };
-                if len > 4096 {
-                    return Err("iteration limit".into());
-                }
-                let mut values = Vec::with_capacity(len);
-                let mut chars = if let Text(s) = &first {
-                    Some(s.chars())
-                } else {
-                    None
-                };
-                for i in 0..len {
-                    let mut value = if let Some(chars) = &mut chars {
-                        Text(chars.next().unwrap().to_string())
-                    } else {
-                        self.get_js(first.clone(), &i.to_string())?
-                    };
-                    if op == "arrayFrom" && second != Undefined {
-                        value =
-                            self.call(second.clone(), vec![value, Number(i as f64)], Undefined)?;
-                    }
-                    values.push(value);
-                }
                 if op == "arrayFrom" {
                     return Ok(self.list_value(values));
                 }
+                let len = values.len();
                 let p = self.pending();
                 if op != "race" {
                     let mode = match op {
@@ -717,7 +854,35 @@ impl<'a, H: Host> Vm<'a, H> {
                     }
                 }
                 for (i, v) in values.into_iter().enumerate() {
-                    let source = self.assimilate(v)?;
+                    let next = self.call(resolve.clone(), vec![v], Builtin("Promise"));
+                    let result = match next {
+                        Ok(Object(id))
+                            if self.tasks.promises.contains_key(&id)
+                                && !self.objects[id].fields.contains_key("then") =>
+                        {
+                            Ok(id)
+                        }
+                        Ok(object @ Object(_)) => match self.get_js(object.clone(), "then") {
+                            Ok(then) if self.callable(&then) => {
+                                let source = self.pending();
+                                self.resolve_pair(source, then, object).map(|_| source)
+                            }
+                            Ok(_) => self.raise("TypeError", "then not callable"),
+                            Err(e) => Err(e),
+                        },
+                        Ok(_) => self.raise("TypeError", "resolve did not return an object"),
+                        Err(e) => Err(e),
+                    };
+                    let source = match result {
+                        Ok(src) => src,
+                        Err(msg) if self.thrown.is_some() => {
+                            let error = self.thrown.take().unwrap_or(Text(msg));
+                            self.tasks.groups.remove(&p);
+                            self.settle(p, true, error)?;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    };
                     self.watch(
                         source,
                         if op == "race" {
@@ -784,6 +949,10 @@ impl<'a, H: Host> Vm<'a, H> {
     }
     pub(super) fn accept_settlements(&mut self) -> Result<()> {
         while let Some((key, failed, value)) = self.host.settled() {
+            if let Some(url) = self.loader.active.remove(&key) {
+                self.import_response(url, failed, value)?;
+                continue;
+            }
             if let Some(target) = self.tasks.external.remove(&key) {
                 let reason = match value {
                     Text(msg)
@@ -847,7 +1016,16 @@ impl<'a, H: Host> Vm<'a, H> {
     }
     pub fn checkpoint(&mut self) -> Result<()> {
         self.accept_settlements()?;
-        while let Some((reaction, result)) = self.tasks.jobs.pop_front() {
+        self.pump_modules()?;
+        loop {
+            let Some((reaction, result)) = self.tasks.jobs.pop_front() else {
+                // Resuming top-level await may unblock a module or settle an import.
+                self.pump_modules()?;
+                if self.tasks.jobs.is_empty() {
+                    break;
+                }
+                continue;
+            };
             if self.fuel == 0 {
                 return Err("microtask execution limit".into());
             }
@@ -897,7 +1075,7 @@ impl<'a, H: Host> Vm<'a, H> {
                     };
                     let value = result.clone().unwrap_or_else(|e| e);
                     if !self.callable(&handler) {
-                        self.settle(target, failed, value)?;
+                        self.complete(target, failed, value)?;
                         continue;
                     }
                     let args = if cleanup { vec![] } else { vec![value] };

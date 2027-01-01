@@ -46,6 +46,7 @@ impl<H: Host> Vm<'_, H> {
         }
         self.fuel -= 1;
         match v {
+            BigInt(_) => return Err("TypeError: BigInt cannot be serialized".into()),
             Null => out.push_str("null"),
             Number(x) if !x.is_finite() => out.push_str("null"),
             Number(_) | Bool(_) => out.push_str(&v.text()?),
@@ -58,7 +59,7 @@ impl<H: Host> Vm<'_, H> {
                 out.push('"');
             }
             Text(s) => out.push_str(&serde_json::to_string(s).unwrap()),
-            Undefined | Builtin(_) => return Ok(false),
+            Undefined | Builtin(_) | Symbol(_) => return Ok(false),
             Host(_) => return Err("unsupported host object serialization".into()),
             Object(i) => {
                 if self.objects[*i].closure.is_some() {
@@ -88,7 +89,12 @@ impl<H: Host> Vm<'_, H> {
                     out.push(']');
                 } else {
                     // Array-index keys precede other own keys in insertion order.
-                    let mut keys = obj.fields.keys().cloned().collect::<Vec<_>>();
+                    let mut keys = obj
+                        .fields
+                        .keys()
+                        .filter(|k| !k.starts_with('\0'))
+                        .cloned()
+                        .collect::<Vec<_>>();
                     keys.sort_by_key(|s| {
                         s.parse::<u32>()
                             .ok()

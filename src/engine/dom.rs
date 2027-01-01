@@ -12,6 +12,7 @@ const CONSOLE: u32 = 2;
 const LOCATION: u32 = 3;
 const NAVIGATOR: u32 = 4;
 const PERFORMANCE: u32 = 5;
+const NODE_FILTER: u32 = 6;
 
 const STYLE: u32 = 1 << 24;
 const DATA: u32 = 2 << 24;
@@ -57,6 +58,8 @@ pub struct Dom {
     views: HashMap<u32, (u32, std::ops::Range<usize>)>,
     decoders: HashMap<u32, Vec<u8>>,
     streams: HashMap<u32, VecDeque<Js>>,
+    stream_pipes: HashMap<u32, (u32, u32)>,
+    stream_waiters: HashMap<u32, VecDeque<u32>>,
     pub css: std::rc::Rc<super::Sheets>,
     pub measures: u32,
     nodes: Vec<Node>,
@@ -129,6 +132,8 @@ impl Dom {
             views: Default::default(),
             decoders: Default::default(),
             streams: Default::default(),
+            stream_pipes: Default::default(),
+            stream_waiters: Default::default(),
             css: Default::default(),
             measures: 0,
             nodes: (0..8).map(|_| Node::default()).collect(),
@@ -184,6 +189,23 @@ impl Dom {
     }
     fn attr(&self, id: u32, key: &str) -> Option<&str> {
         self.node(id).attrs.get(key)?.as_str()
+    }
+    // Storage is isolated to the origin and lifetime of this document.
+    fn store_item(&mut self, id: u32, key: &str, value: String) -> Result<()> {
+        let fields = &mut self.node_mut(id).attrs;
+        if fields.len() >= 1024 && !fields.contains_key(key) {
+            return Err("storage key limit".into());
+        }
+        let used: usize = fields
+            .iter()
+            .filter(|(k, _)| k.as_str() != key)
+            .map(|(k, v)| k.len() + v.as_str().map_or(0, str::len))
+            .sum();
+        if used + key.len() + value.len() > 1024 * 1024 {
+            return Err("storage quota exceeded".into());
+        }
+        fields.insert(key.into(), V::String(value));
+        Ok(())
     }
     fn create(&mut self, tag: &str, data: &str) -> Result<u32> {
         if self.nodes.len() >= MAX_NODES {

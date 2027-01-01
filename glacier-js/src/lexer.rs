@@ -2,7 +2,7 @@ use super::Result;
 
 #[derive(Clone)]
 pub struct Lexer<'a> {
-    src: &'a str,
+    pub(super) src: &'a str,
     rest: &'a str,
     size: usize,
 }
@@ -46,6 +46,45 @@ impl<'a> Lexer<'a> {
         }
         Err("unterminated template".into())
     }
+    /// The parser, rather than the previous token, selects the regexp lexical goal.
+    pub fn regexp(&mut self, start: usize) -> Result<(&'a str, &'a str)> {
+        let bytes = &self.src[start + 1..];
+        let mut class = false;
+        let mut escaped = false;
+        for (i, c) in bytes.char_indices() {
+            if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                break;
+            }
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match c {
+                '\\' => escaped = true,
+                '[' => class = true,
+                ']' => class = false,
+                '/' if !class => {
+                    let tail = &bytes[i + 1..];
+                    let len = tail
+                        .find(|c: char| !c.is_alphanumeric() && c != '$' && c != '_')
+                        .unwrap_or(tail.len());
+                    let flags = &tail[..len];
+                    if flags.len() > 8
+                        || flags
+                            .char_indices()
+                            .any(|(i, f)| !"dgimsuvy".contains(f) || flags[..i].contains(f))
+                        || flags.contains('u') && flags.contains('v')
+                    {
+                        return Err("invalid regexp flags".into());
+                    }
+                    self.rest = &tail[len..];
+                    return Ok((&bytes[..i], flags));
+                }
+                _ => {}
+            }
+        }
+        Err("unterminated regexp".into())
+    }
     pub fn next(&mut self) -> Result<&'a str> {
         loop {
             self.rest = self
@@ -70,10 +109,41 @@ impl<'a> Lexer<'a> {
             return Ok("");
         };
         let mut end = ch.len_utf8();
-        if ch == '_' || ch == '$' || ch.is_alphabetic() {
-            end = s
-                .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
-                .unwrap_or(s.len());
+        if ch == '_' || ch == '$' || ch.is_alphabetic() || ch == '\\' && s.starts_with("\\u") {
+            end = 0;
+            while end < s.len() {
+                let suffix = &s[end..];
+                let (c, size) = if suffix.starts_with("\\u") {
+                    let (size, digits) = if let Some(rest) = suffix.strip_prefix("\\u{") {
+                        let close = rest.find('}').ok_or("invalid identifier escape")?;
+                        (close + 4, &rest[..close])
+                    } else {
+                        (6, suffix.get(2..6).ok_or("invalid identifier escape")?)
+                    };
+                    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err("invalid identifier escape".into());
+                    }
+                    let value = u32::from_str_radix(digits, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .ok_or("invalid identifier code point")?;
+                    (value, size)
+                } else {
+                    let c = suffix.chars().next().unwrap();
+                    (c, c.len_utf8())
+                };
+                if !(c == '_'
+                    || c == '$'
+                    || c.is_alphabetic()
+                    || end > 0 && (c.is_alphanumeric() || matches!(c, '\u{200c}' | '\u{200d}')))
+                {
+                    if suffix.starts_with("\\u") {
+                        return Err("invalid escaped identifier character".into());
+                    }
+                    break;
+                }
+                end += size;
+            }
         } else if ch == '0'
             && matches!(
                 s.as_bytes().get(1),
@@ -129,14 +199,20 @@ impl<'a> Lexer<'a> {
             }
         } else {
             for op in [
-                "...", "===", "!==", ">>>", "**=", "=>", "==", "!=", "&&", "||", "++", "--", "<=",
-                ">=", "+=", "-=", "*=", "/=", "%=", "**", "<<", ">>",
+                ">>>=", "<<=", ">>=", "??=", "&&=", "||=", "?.", "??", "&=", "|=", "^=", "...",
+                "===", "!==", ">>>", "**=", "=>", "==", "!=", "&&", "||", "++", "--", "<=", ">=",
+                "+=", "-=", "*=", "/=", "%=", "**", "<<", ">>",
             ] {
-                if s.starts_with(op) {
+                if s.starts_with(op)
+                    && !(op == "?." && s.as_bytes().get(2).is_some_and(u8::is_ascii_digit))
+                {
                     end = op.len();
                     break;
                 }
             }
+        }
+        if s.as_bytes().get(end) == Some(&b'n') && ch.is_ascii_digit() && !s[..end].contains('.') {
+            end += 1;
         }
         self.rest = &s[end..];
         Ok(&s[..end])
@@ -151,6 +227,13 @@ pub fn string_units(token: &str) -> Result<Vec<u16>> {
     decode_units(&token[1..token.len() - 1])
 }
 
+pub(super) fn identifier_text(raw: &str) -> Result<String> {
+    if raw.contains('\\') {
+        String::from_utf16(&decode_units(raw)?).map_err(|_| "invalid identifier".into())
+    } else {
+        Ok(raw.to_owned())
+    }
+}
 fn decode_units(raw: &str) -> Result<Vec<u16>> {
     let mut chars = raw.chars().peekable();
     let mut units = Vec::new();

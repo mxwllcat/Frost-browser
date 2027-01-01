@@ -8,5 +8,6 @@ publish = false
 strip = true
 
 [dependencies]
+regress = "0.12"
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = "2"

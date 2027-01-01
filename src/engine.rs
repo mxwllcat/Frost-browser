@@ -590,10 +590,21 @@ fn transfer(
                 tr.progress_function(|_, _, _, _| !flag.load(std::sync::atomic::Ordering::Relaxed))
                     .map_err(|e| e.to_string())?;
             }
-            if external || resource == Resource::Fetch {
+            if matches!(resource, Resource::Script | Resource::Fetch) || external {
                 tr.header_function(|line| {
                     if line.starts_with(b"HTTP/") {
                         visible.clear();
+                    }
+                    if resource == Resource::Script && line.len() < 4096 {
+                        if let Some((name, v)) = std::str::from_utf8(line)
+                            .ok()
+                            .and_then(|v| v.split_once(':'))
+                        {
+                            if name.eq_ignore_ascii_case("content-type") {
+                                visible.clear();
+                                visible.push(("content-type".into(), v.trim().to_owned()))
+                            }
+                        }
                     }
                     if resource == Resource::Fetch
                         && visible.len() < 64
@@ -1185,23 +1196,32 @@ fn page(
         }
     }
     let classics = sources.len();
+    let classic_bytes = used;
     graph.discover(&mut sources, &mut used, &mut queue);
+    let remaining = glacier_js::DOCUMENT_NODES.saturating_sub(graph.node_count);
+    let module_budget = &graph.syntax;
     drop(queue);
     // Keep at most eight active parsers and reserve a bounded AST budget for
     // the whole document, including very dense generated expressions.
     let lanes = parallelism().min(8).min(sources.len()).max(1);
     let programs = std::thread::scope(|scope| {
         let mut jobs = vec![];
-        for slice in sources.chunks(sources.len().div_ceil(lanes).max(1)) {
+        let chunk = sources.len().div_ceil(lanes).max(1);
+        for (partition, slice) in sources.chunks(chunk).enumerate() {
             let parse = move || {
                 slice
                     .iter()
-                    .map(|(_, code, index)| {
-                        let limit = (600_000usize * code.len() / used.max(1) + 256).min(200_000);
+                    .enumerate()
+                    .map(|(k, (_, code, index))| {
                         if *index == 0 {
-                            glacier_js::parse_module(code, limit)
+                            let quota = module_budget
+                                .get(&(partition * chunk + k))
+                                .copied()
+                                .unwrap_or(0);
+                            glacier_js::parse_module(code, quota + 1)
                         } else {
-                            glacier_js::parse_limited(code, limit)
+                            let quota = remaining.saturating_mul(code.len()) / classic_bytes.max(1);
+                            glacier_js::parse_limited(code, quota.min(glacier_js::SCRIPT_NODES) + 1)
                         }
                     })
                     .collect::<Vec<_>>()
@@ -1260,6 +1280,7 @@ fn page(
                 eprintln!("Glacier JS + {stage} {label} {kind} {info}");
             }
         }
+        logs.append(&mut vm.host.logs);
         match result {
             Ok(_) => completed += 1,
             Err(e) => logs.push(format!(

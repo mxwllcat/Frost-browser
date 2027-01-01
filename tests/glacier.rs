@@ -514,3 +514,175 @@ fn xhr_async_order_and_reopen() {
         "{frames:?}"
     );
 }
+
+#[test]
+fn dynamic_import_is_lazy_deduplicated_and_keeps_live_exports() {
+    use std::{
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut page = document(
+        r#"<script type="module">
+    if (false) import('./ignored.js');
+    const a=import('./lib/load.js');
+    const b=import('./lib/load.js');
+    const deps=await Promise.all([a,b]);
+    const ns=deps[0];
+    ns.increment();
+    document.title=[ns===deps[1],ns.default(),ns.n].join('/');
+    </script>"#,
+    );
+    page["url"] = json!(format!("http://{}/page", listener.local_addr().unwrap()));
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let start = Instant::now();
+        for (path,source)in [
+            ("/lib/load.js","import * as counter from './counter.js'; export {increment,n} from './counter.js'; export default ()=>counter.n*2;"),
+            ("/lib/counter.js","export let n=await Promise.resolve(3);export function increment(){n++}"),
+        ]{
+            let mut socket=loop{
+                if let Ok((conn,_))=listener.accept(){break conn}
+                assert!(start.elapsed()<Duration::from_secs(5),"missing {path}");
+                std::thread::sleep(Duration::from_millis(5))
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut lines=BufReader::new(&socket).lines();
+            let request=lines.next().unwrap().unwrap();
+            assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+            while let Some(Ok(line))=lines.next(){if line.is_empty(){break}}
+            write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/javascript; charset=utf-8\r\nContent-Length: {}\r\n\r\n{source}",source.len()).unwrap();
+        }
+    });
+    let frames = poll_page(&page, |page| page[0] == "true/8/4");
+    server.join().unwrap();
+    assert_eq!(frames.last().unwrap()[0], "true/8/4", "{frames:?}");
+}
+
+#[test]
+fn global_variables_and_window_share_classic_bindings() {
+    let frames = worker(&[document(
+        r#"<script>
+    var count=1;let local=123; function bump(){count++}
+    window.count=4; window.bump();
+    document.title=[window.Math===Math,self.Object===Object,window.local,count].join('/');
+    </script>"#,
+    )]);
+    assert_eq!(frames[0][0], "true/true//5", "{frames:?}");
+}
+
+#[test]
+fn open_transform_delivers_pending_reads_and_eof() {
+    let frames = worker(&[document(
+        r#"<script>
+    let send;
+    const source=new ReadableStream({start(c){send=c}});
+    const reader=source.pipeThrough(new TextDecoderStream()).getReader();
+    const a=reader.read(),b=reader.read();
+    send.enqueue(new Uint8Array([208]));
+    send.enqueue(new Uint8Array([175]));send.close();
+    Promise.all([a,b]).then(v=>document.title=v[0].value+'/'+v[1].done)
+    </script>"#,
+    )]);
+    assert_eq!(frames[0][0], "Я/true", "{frames:?}");
+}
+
+#[test]
+fn web_storage_keys_are_scoped_and_mutable() {
+    let result = worker(&[document(
+        r#"<script>
+    localStorage.setItem('test',10);
+    sessionStorage.setItem('test',20);
+    const name=localStorage.key(0);
+    const local=window.localStorage.getItem(name);
+    localStorage.removeItem(name);
+    document.title=[local,sessionStorage.test,localStorage.length,localStorage.getItem(name)===null].join(',');
+    sessionStorage.clear();
+    </script>"#,
+    )]);
+    assert_eq!(result[0][0], "10,20,0,true", "{result:?}")
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn deep_calls_stop_before_native_stack_exhaustion() {
+    let result = worker(&[document(
+        r#"<script>
+    function depth(n){return n===0 ? 1:1+depth(n-1)}
+    document.title=String(depth(90));
+    </script><script>depth(1e6)</script>
+    <script>document.title+=':alive'</script>"#,
+    )]);
+    assert_eq!(result[0][0], "91:alive", "{result:?}");
+    assert!(result[0][2].to_string().contains("EngineError VM stack"));
+}
+
+#[test]
+fn buffer_views_share_writes_and_slice_copies() {
+    let result = worker(&[document(
+        r#"<script>
+    const raw=new ArrayBuffer(4),a=new Uint8Array(raw,1,2);
+    a[0]=42;const copy=raw.slice(1,2);a[0]=3;
+    document.title=[new Uint8Array(raw)[1],new Uint8Array(copy)[0],ArrayBuffer.isView(a),raw instanceof ArrayBuffer].join('/');
+    </script>"#,
+    )]);
+    assert_eq!(result[0][0], "3/42/true/true", "{result:?}")
+}
+
+#[test]
+fn typed_array_ranges_use_element_offsets() {
+    let result = worker(&[document(
+        r#"<script>
+    const raw=new ArrayBuffer(16),ints=new Uint32Array(raw,4,3);
+    const signed=new Int32Array(raw);
+    ints[0]=-1;ints[2]=9;
+    const sub=ints.subarray(2);sub[0]=7;
+    const copy=new Uint16Array(ints);
+    document.title=[ints.length,ints[0],signed[1],sub.byteOffset,ints[2],copy[0],ArrayBuffer.isView(ints)].join('/');
+    </script>"#,
+    )]);
+    assert_eq!(
+        result[0][0], "3/4294967295/-1/12/7/65535/true",
+        "{result:?}"
+    )
+}
+
+#[test]
+fn data_views_accept_unaligned_offsets_and_explicit_byte_order() {
+    let result = worker(&[document(
+        r#"<script>
+    let raw=new ArrayBuffer(14), v=new DataView(raw,1,12);
+    v.setUint32(1,0xdeadbeef);
+    v.setFloat32(5,-3.25,true);
+    document.title=[v.getUint16(1),v.getUint16(1,true),v.getFloat32(5,true),v.byteOffset,v.byteLength,ArrayBuffer.isView(v)].join('/');
+    </script>"#,
+    )]);
+    assert_eq!(result[0][0], "57005/44510/-3.25/1/12/true", "{result:?}")
+}
+
+#[test]
+fn typed_array_set_handles_overlapping_views() {
+    let result = worker(&[document(
+        r#"<script>
+    let a=new Uint16Array([257,258,259,260]);a.set(a.subarray(0,3),1);
+    a.fill(511,-1);
+    document.title=Array.from(a).join('/');
+    </script>"#,
+    )]);
+    assert_eq!(result[0][0], "257/257/258/511", "{result:?}")
+}
+
+#[test]
+fn traversal_skips_containers_and_prunes_rejected_subtrees() {
+    let result = worker(&[document(
+        r#"<main><strong>hidden</strong><span>shown</span></main>
+    <script>
+    const visitor={acceptNode(n){return n.nodeType===3?1:n.tag==='strong'?2:3}};
+    const w=document.createTreeWalker(document.querySelector('main'),NodeFilter.SHOW_ELEMENT|NodeFilter.SHOW_TEXT,visitor);
+    let active=w.nextNode();
+    document.title=[active.textContent,w.currentNode===active,w.nextNode()===null].join(',');
+    </script>"#,
+    )]);
+    assert_eq!(result[0][0], "shown,true,true", "{result:?}")
+}

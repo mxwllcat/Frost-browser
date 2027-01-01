@@ -61,19 +61,205 @@ impl Dom {
         self.buffers.get_mut(source)?.get_mut(range.clone())
     }
     pub(super) fn view(&mut self, source: u32, offset: usize, length: usize) -> Result<Js> {
+        self.typed_view(source, offset, length, "Uint8Array")
+    }
+    fn typed_view(&mut self, source: u32, offset: usize, length: usize, kind: &str) -> Result<Js> {
+        let width = Self::element_size(kind);
+        if offset % width != 0 || length % width != 0 {
+            return Err("unaligned typed array".into());
+        }
         let end = offset.checked_add(length).ok_or("offset limit")?;
         if end > self.buffers.get(&source).ok_or("invalid buffer")?.len() {
             return Err("invalid offset".into());
         }
-        let id = self.create("#bytes", "")?;
+        let id = self.create("#bytes", kind)?;
         self.node_mut(id).values.extend([
-            ("length".into(), Number(length as f64)),
+            ("BYTES_PER_ELEMENT".into(), Number(width as f64)),
+            ("length".into(), Number((length / width) as f64)),
             ("byteLength".into(), Number(length as f64)),
             ("byteOffset".into(), Number(offset as f64)),
             ("buffer".into(), Host(source)),
         ]);
         self.views.insert(id, (source, offset..end));
         Ok(Host(id))
+    }
+    fn element_size(kind: &str) -> usize {
+        match kind {
+            "Int16Array" | "Uint16Array" => 2,
+            "Int32Array" | "Uint32Array" | "Float32Array" => 4,
+            "Float64Array" => 8,
+            _ => 1,
+        }
+    }
+    pub(super) fn element(&self, id: u32, index: usize) -> Js {
+        let kind = self.node(id).data.as_str();
+        let size = Self::element_size(kind);
+        let Some(chunk) = self.bytes(id).and_then(|b| b.chunks_exact(size).nth(index)) else {
+            return Undefined;
+        };
+        Number(match kind {
+            "Int8Array" => (chunk[0] as i8) as f64,
+            "Uint16Array" => u16::from_ne_bytes(chunk.try_into().unwrap()) as f64,
+            "Int16Array" => i16::from_ne_bytes(chunk.try_into().unwrap()) as f64,
+            "Int32Array" => i32::from_ne_bytes(chunk.try_into().unwrap()) as f64,
+            "Uint32Array" => u32::from_ne_bytes(chunk.try_into().unwrap()) as f64,
+            "Float32Array" => f32::from_ne_bytes(chunk.try_into().unwrap()) as f64,
+            "Float64Array" => f64::from_ne_bytes(chunk.try_into().unwrap()),
+            _ => chunk[0] as f64,
+        })
+    }
+    pub(super) fn put_element(&mut self, id: u32, index: usize, n: f64) -> Result<()> {
+        let kind = self.node(id).data.as_str();
+        let size = Self::element_size(kind);
+        let bits = match kind {
+            "Float64Array" => n.to_bits().to_ne_bytes().to_vec(),
+            "Float32Array" => (n as f32).to_ne_bytes().to_vec(),
+            "Uint8ClampedArray" => vec![n.clamp(0., 255.).round_ties_even() as u8],
+            _ => {
+                let raw = n.trunc().rem_euclid(4294967296.) as u32;
+                match size {
+                    1 => vec![raw as u8],
+                    2 => (raw as u16).to_ne_bytes().to_vec(),
+                    _ => raw.to_ne_bytes().to_vec(),
+                }
+            }
+        };
+        if let Some(view) = self
+            .bytes_mut(id)
+            .and_then(|data| data.chunks_exact_mut(size).nth(index))
+        {
+            view.copy_from_slice(&bits);
+        }
+        Ok(())
+    }
+    pub(super) fn typed_array(&mut self, kind: &str, args: &[Js]) -> Result<Js> {
+        let width = Self::element_size(kind);
+        let input = args.first().unwrap_or(&Undefined);
+        if let Host(buffer) = *input {
+            if self.node(buffer).tag == "#arraybuffer" {
+                let len = self.bytes(buffer).ok_or("invalid buffer")?.len();
+                let offset = args.get(1).map_or(Ok(0.), Js::number)?.trunc();
+                if offset < 0. || offset > len as f64 {
+                    return Err("invalid offset".into());
+                }
+                let offset = offset as usize;
+                let size = match args.get(2) {
+                    None | Some(Undefined) => (len - offset) as f64,
+                    Some(n) => n.number()?.trunc() * width as f64,
+                };
+                if size < 0. || size > (len - offset) as f64 {
+                    return Err("invalid byte length".into());
+                }
+                return self.typed_view(buffer, offset, size as usize, kind);
+            }
+        }
+        let count = match input {
+            Host(source) if self.views.contains_key(source) => {
+                self.bytes(*source).unwrap().len() / Self::element_size(&self.node(*source).data)
+            }
+            _ => {
+                let count = input.number()?.trunc();
+                if count < 0. || count > 1048576. {
+                    return Err("invalid typed array length".into());
+                }
+                count as usize
+            }
+        };
+        if count > 1048576 {
+            return Err("typed array length limit".into());
+        }
+        let bytes = count * width;
+        let buffer = self.create("#arraybuffer", "")?;
+        self.store_bytes(buffer, vec![0; bytes])?;
+        self.node_mut(buffer)
+            .values
+            .insert("byteLength".into(), Number(bytes as f64));
+        let result = self.typed_view(buffer, 0, bytes, kind)?;
+        if let (Host(src), Host(dest)) = (input, &result) {
+            for index in 0..count {
+                self.put_element(*dest, index, self.element(*src, index).number()?)?
+            }
+        }
+        Ok(result)
+    }
+    pub(super) fn data_view(&mut self, args: &[Js]) -> Result<Js> {
+        let Some(&Host(buffer)) = args.first() else {
+            return Err("TypeError: DataView needs an ArrayBuffer".into());
+        };
+        if self.node(buffer).tag != "#arraybuffer" {
+            return Err("TypeError: expected ArrayBuffer".into());
+        }
+        let n = self.bytes(buffer).ok_or("missing buffer")?.len();
+        let start = args.get(1).map_or(Ok(0.), Js::number)?.trunc();
+        if start < 0. || start > n as f64 {
+            return Err("RangeError: invalid byte offset".into());
+        }
+        let start = start as usize;
+        let size = match args.get(2) {
+            None | Some(Undefined) => (n - start) as f64,
+            Some(x) => x.number()?.trunc(),
+        };
+        if size < 0. || size > (n - start) as f64 {
+            return Err("RangeError: invalid byte length".into());
+        }
+        let len = size as usize;
+        let view = self.create("#dataview", "")?;
+        self.node_mut(view).values.extend([
+            ("byteLength".into(), Number(len as f64)),
+            ("byteOffset".into(), Number(start as f64)),
+            ("buffer".into(), Host(buffer)),
+        ]);
+        self.views.insert(view, (buffer, start..start + len));
+        Ok(Host(view))
+    }
+    pub(super) fn data_access(&mut self, i: u32, op: &str, args: &[Js]) -> Result<Js> {
+        if self.node(i).tag != "#dataview" {
+            return Err("TypeError: invalid DataView receiver".into());
+        }
+        let write = op.starts_with("set");
+        let kind = &op[3..];
+        let width = match kind {
+            "Int8" | "Uint8" => 1,
+            "Uint16" | "Int16" => 2,
+            "Float64" => 8,
+            _ => 4,
+        };
+        let raw = args.first().map_or(Ok(0.), Js::number)?.trunc();
+        if raw < 0. || raw > u32::MAX as f64 {
+            return Err("RangeError: invalid offset".into());
+        }
+        let little = args.get(if write { 2 } else { 1 }).is_some_and(Js::truth);
+        let chunk = self
+            .bytes_mut(i)
+            .and_then(|b| b.get_mut(raw as usize..))
+            .and_then(|b| b.get_mut(..width))
+            .ok_or("RangeError: view offset")?;
+        if write {
+            let value = args.get(1).map_or(Ok(f64::NAN), Js::number)?;
+            let bits = match kind {
+                "Float64" => value.to_bits(),
+                "Float32" => (value as f32).to_bits() as u64,
+                _ => value.trunc().rem_euclid(4294967296.) as u32 as u64,
+            };
+            for (p, byte) in chunk.iter_mut().enumerate() {
+                let digit = if little { p } else { width - 1 - p };
+                *byte = (bits >> (8 * digit)) as u8;
+            }
+            return Ok(Undefined);
+        }
+        let mut bits = 0u64;
+        for (p, byte) in chunk.iter().enumerate() {
+            let digit = if little { p } else { width - 1 - p };
+            bits |= (*byte as u64) << (8 * digit)
+        }
+        Ok(Number(match kind {
+            "Int8" => bits as i8 as f64,
+            "Int16" => bits as i16 as f64,
+            "Int32" => bits as i32 as f64,
+            "Float64" => f64::from_bits(bits),
+            "Float32" => f32::from_bits(bits as u32) as f64,
+            _ => bits as f64,
+        }))
     }
     pub(super) fn byte_view(&mut self, bytes: Vec<u8>) -> Result<Js> {
         let buffer = self.create("#arraybuffer", "")?;
@@ -86,6 +272,26 @@ impl Dom {
     }
     pub(super) fn binary_member(&self, id: u32, key: &str) -> Option<Js> {
         Some(match (self.node(id).tag.as_str(), key) {
+            ("#dataview", key) => match key {
+                "getInt8" => Builtin("web:dataView.getInt8"),
+                "getUint8" => Builtin("web:dataView.getUint8"),
+                "getInt16" => Builtin("web:dataView.getInt16"),
+                "getUint16" => Builtin("web:dataView.getUint16"),
+                "getInt32" => Builtin("web:dataView.getInt32"),
+                "getUint32" => Builtin("web:dataView.getUint32"),
+                "getFloat32" => Builtin("web:dataView.getFloat32"),
+                "getFloat64" => Builtin("web:dataView.getFloat64"),
+                "setInt8" => Builtin("web:dataView.setInt8"),
+                "setUint8" => Builtin("web:dataView.setUint8"),
+                "setInt16" => Builtin("web:dataView.setInt16"),
+                "setUint16" => Builtin("web:dataView.setUint16"),
+                "setInt32" => Builtin("web:dataView.setInt32"),
+                "setUint32" => Builtin("web:dataView.setUint32"),
+                "setFloat32" => Builtin("web:dataView.setFloat32"),
+                "setFloat64" => Builtin("web:dataView.setFloat64"),
+                _ => return None,
+            },
+            ("#arraybuffer", "slice") => Builtin("web:bufferSlice"),
             ("#bytes", "subarray") => Builtin("web:subarray"),
             ("#bytes", "slice") => Builtin("web:byteSlice"),
             ("#blob", "arrayBuffer") => Builtin("web:blobBuffer"),
@@ -127,6 +333,92 @@ impl Dom {
             return Err("TypeError: invalid UTF-8".into());
         }
         Ok(Text(String::from_utf8_lossy(content).into_owned()))
+    }
+
+    fn deliver_read(&mut self, promise: u32, chunk: Option<Js>) -> Result<()> {
+        let record = self.create("#readResult", "")?;
+        self.node_mut(record).values.extend([
+            ("done".into(), Bool(chunk.is_none())),
+            ("value".into(), chunk.unwrap_or(Undefined)),
+        ]);
+        self.resolve(promise, Ok(Host(record)))
+    }
+
+    fn convert_stream(
+        &mut self,
+        decoder: u32,
+        mut chunks: VecDeque<Js>,
+        closed: bool,
+    ) -> Result<VecDeque<Js>> {
+        let encode = self.node(decoder).tag == "#encoderStream";
+        let mut output = VecDeque::new();
+        while let Some(chunk) = chunks.pop_front() {
+            if encode {
+                let bytes = chunk.text()?.into_bytes();
+                if !bytes.is_empty() {
+                    output.push_back(self.byte_view(bytes)?)
+                }
+                continue;
+            }
+            let Host(key) = chunk else {
+                return Err("TypeError: expected bytes".into());
+            };
+            let bytes = self.bytes(key).ok_or("TypeError: expected bytes")?.to_vec();
+            let text = self.decode(decoder, &bytes, true)?;
+            if text != Text(String::new()) {
+                output.push_back(text)
+            }
+        }
+        if !encode && closed {
+            let last = self.decode(decoder, &[], false)?;
+            if last != Text(String::new()) {
+                output.push_back(last)
+            }
+        }
+
+        Ok(output)
+    }
+
+    // A transform may receive an empty prefix of a multibyte character.
+    // Keep outstanding reads pending until data or completion reaches them.
+    fn push_stream(
+        &mut self,
+        mut stream: u32,
+        mut chunks: VecDeque<Js>,
+        closed: bool,
+    ) -> Result<()> {
+        while let Some(&(transform, next)) = self.stream_pipes.get(&stream) {
+            chunks = self.convert_stream(transform, chunks, closed)?;
+            if closed {
+                self.node_mut(stream)
+                    .values
+                    .insert("closed".into(), Bool(true));
+                self.stream_pipes.remove(&stream);
+            }
+            stream = next;
+        }
+        let queue = self.streams.get_mut(&stream).ok_or("stream used")?;
+        if queue.len() + chunks.len() > 1024 {
+            return Err("stream queue limit".into());
+        }
+        queue.append(&mut chunks);
+        if closed {
+            self.node_mut(stream)
+                .values
+                .insert("closed".into(), Bool(true));
+        }
+        while !self.streams[&stream].is_empty() || closed {
+            let Some(request) = self
+                .stream_waiters
+                .get_mut(&stream)
+                .and_then(|q| q.pop_front())
+            else {
+                break;
+            };
+            let value = self.streams.get_mut(&stream).unwrap().pop_front();
+            self.deliver_read(request, value)?;
+        }
+        Ok(())
     }
 
     pub(super) fn binary_operation(&mut self, i: u32, name: &str, args: &[Js]) -> Result<Js> {
@@ -175,14 +467,37 @@ impl Dom {
                 self.resolve(promise, Ok(result))?;
                 Host(promise)
             }
+            "bufferSlice" => {
+                let source = self.bytes(i).ok_or("invalid buffer")?;
+                let start = position(args.first(), 0, source.len())?;
+                let end = position(args.get(1), source.len(), source.len())?.max(start);
+                let data = source[start..end].to_vec();
+                let id = self.create("#arraybuffer", "")?;
+                self.store_bytes(id, data)?;
+                self.node_mut(id)
+                    .values
+                    .insert("byteLength".into(), Number((end - start) as f64));
+                Host(id)
+            }
             "subarray" | "byteSlice" => {
                 let (buffer, range) = self.views.get(&i).ok_or("invalid byte view")?.clone();
-                let start = position(args.first(), 0, range.len())?;
-                let end = position(args.get(1), range.len(), range.len())?.max(start);
+                let kind = self.node(i).data.clone();
+                let width = Self::element_size(&kind);
+                let count = range.len() / width;
+                let start = position(args.first(), 0, count)? * width;
+                let end = position(args.get(1), count, count)?
+                    .saturating_mul(width)
+                    .max(start);
                 if name == "byteSlice" {
-                    self.byte_view(self.bytes(i).ok_or("invalid view")?[start..end].to_vec())?
+                    let data = self.bytes(i).ok_or("invalid view")?[start..end].to_vec();
+                    let copy = self.create("#arraybuffer", "")?;
+                    self.store_bytes(copy, data)?;
+                    self.node_mut(copy)
+                        .values
+                        .insert("byteLength".into(), Number((end - start) as f64));
+                    self.typed_view(copy, 0, end - start, &kind)?
                 } else {
-                    self.view(buffer, range.start + start, end - start)?
+                    self.typed_view(buffer, range.start + start, end - start, &kind)?
                 }
             }
             "atob" => {
@@ -272,17 +587,13 @@ impl Dom {
                 if self.node(parent).values.get("closed") == Some(&Bool(true)) {
                     return Err("TypeError: stream closed".into());
                 }
-                if name == "streamClose" {
-                    self.node_mut(parent)
-                        .values
-                        .insert("closed".into(), Bool(true));
+                let end = name == "streamClose";
+                let chunks = if end {
+                    VecDeque::new()
                 } else {
-                    let queue = self.streams.get_mut(&parent).ok_or("missing stream")?;
-                    if queue.len() >= 1024 {
-                        return Err("stream queue limit".into());
-                    }
-                    queue.push_back(first)
-                }
+                    VecDeque::from([first])
+                };
+                self.push_stream(parent, chunks, end)?;
                 Undefined
             }
             "pipeThrough" => {
@@ -298,8 +609,15 @@ impl Dom {
                 {
                     return Err("TypeError: invalid stream".into());
                 }
-                let encode = self.node(decoder).tag == "#encoderStream";
-                let mut chunks = if self.node(i).tag == "#body" {
+                let closed = self.node(i).tag == "#body"
+                    || self.node(i).values.get("closed") == Some(&Bool(true));
+                if self.node(decoder).values.get("inUse") == Some(&Bool(true)) {
+                    return Err("transform already used".into());
+                }
+                self.node_mut(decoder)
+                    .values
+                    .insert("inUse".into(), Bool(true));
+                let chunks = if self.node(i).tag == "#body" {
                     let owner = self.node(i).parent;
                     let data = self.buffers.remove(&owner).ok_or("body consumed")?;
                     self.node_mut(owner)
@@ -307,41 +625,16 @@ impl Dom {
                         .insert("bodyUsed".into(), Bool(true));
                     VecDeque::from([self.byte_view(data)?])
                 } else {
-                    if self.node(i).values.get("closed") != Some(&Bool(true)) {
-                        return Err("open transform input unsupported".into());
-                    }
                     self.streams.remove(&i).ok_or("stream used")?
                 };
                 self.node_mut(i).values.insert("locked".into(), Bool(true));
                 let stream = self.create("#readable", "")?;
-                let mut output = VecDeque::new();
-                while let Some(chunk) = chunks.pop_front() {
-                    if encode {
-                        let bytes = chunk.text()?.into_bytes();
-                        if !bytes.is_empty() {
-                            output.push_back(self.byte_view(bytes)?)
-                        }
-                        continue;
-                    }
-                    let Host(key) = chunk else {
-                        return Err("TypeError: expected bytes".into());
-                    };
-                    let bytes = self.bytes(key).ok_or("TypeError: expected bytes")?.to_vec();
-                    let text = self.decode(decoder, &bytes, true)?;
-                    if text != Text(String::new()) {
-                        output.push_back(text)
-                    }
+                self.streams.insert(stream, VecDeque::new());
+                if !closed {
+                    self.stream_pipes.insert(i, (decoder, stream));
                 }
-                if !encode {
-                    let last = self.decode(decoder, &[], false)?;
-                    if last != Text(String::new()) {
-                        output.push_back(last)
-                    }
-                }
-                self.streams.insert(stream, output);
-                self.node_mut(stream)
-                    .values
-                    .insert("closed".into(), Bool(true));
+                let output = self.convert_stream(decoder, chunks, closed)?;
+                self.push_stream(stream, output, closed)?;
                 Host(stream)
             }
             "streamReader" => {
@@ -360,18 +653,16 @@ impl Dom {
                     .get_mut(&stream)
                     .ok_or("missing stream")?
                     .pop_front();
-                if chunk.is_none() && self.node(stream).values.get("closed") != Some(&Bool(true)) {
-                    return Err("open stream needs pull".into());
-                }
-                let record = self.create("#readResult", "")?;
-                self.node_mut(record)
-                    .values
-                    .insert("done".into(), Bool(chunk.is_none()));
-                if let Some(value) = chunk {
-                    self.node_mut(record).values.insert("value".into(), value);
-                }
                 let promise = self.create("#promise", "")?;
-                self.resolve(promise, Ok(Host(record)))?;
+                if chunk.is_some() || self.node(stream).values.get("closed") == Some(&Bool(true)) {
+                    self.deliver_read(promise, chunk)?;
+                } else {
+                    let waiting = self.stream_waiters.entry(stream).or_default();
+                    if waiting.len() >= 1024 {
+                        return Err("stream read limit".into());
+                    }
+                    waiting.push_back(promise)
+                }
                 Host(promise)
             }
             _ => return Err("invalid binary operation".into()),
