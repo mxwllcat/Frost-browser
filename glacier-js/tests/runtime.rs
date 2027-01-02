@@ -579,3 +579,131 @@ fn escaped_member_names_work_at_every_position() {
 fn arrays_resize_by_truncating_elements_and_preserve_holes() {
     assert_eq!(js("let a=[3,2,1];a.length=1;a.length=4;[a.length,a[0],1 in a,a.includes(undefined)].join('-')"),"4-3-false-true")
 }
+
+#[test]
+fn regexp_exec_converts_object_and_array_input() {
+    assert_eq!(js("let calls=0;let v={toString(){calls++;return 'x=12'}};[/[0-9]+/.exec(v)[0],/2,3/.test([2,3]),calls].join('/')"),"12/true/1")
+}
+
+#[test]
+fn plain_objects_use_a_shared_prototype_and_can_opt_out() {
+    assert_eq!(js("let a={},p=Object.getPrototypeOf(a);Object.getPrototypeOf(p)===null&&p===Object.prototype&&Object.getPrototypeOf(Object.create(null))===null"),"true")
+}
+
+#[test]
+fn string_replace_substitutions_callbacks_and_offsets() {
+    assert_eq!(
+        js(r#"'xx yy'.replace(/(x+) (y+)/,'$2:$$:$1:$&')"#),
+        "yy:$:xx:xx yy"
+    );
+    assert_eq!(
+        js(r#"'😀12a34'.replace(/(\d+)/g,(m,c,idx)=>idx+'#'+c)"#),
+        "😀2#12a5#34"
+    );
+    assert_eq!(js(r#"'foo'.replaceAll('','/')"#), "/f/o/o/");
+    assert_eq!(
+        js(r#"'red=5'.replace(/(?<key>[a-z]+)=(\d+)/,'$<key>:$2')"#),
+        "red:5"
+    );
+}
+
+#[test]
+fn symbols_are_valid_in_operands() {
+    assert_eq!(js("let id=Symbol('key');let rec={[id]:3};id in rec&&!(Symbol('key') in rec) && Object.prototype.propertyIsEnumerable.call(rec,id)"),"true")
+}
+
+#[test]
+fn prototype_methods_can_be_applied_to_an_array() {
+    assert_eq!(js("let a=[3];let p=Array.prototype.unshift;p.apply(a,[1,2]);Object.hasOwn(a,'2')&&a.join('-')"),"1-2-3")
+}
+
+#[test]
+fn own_descriptors_copy_getters_without_invoking_them() {
+    assert_eq!(js("let n=0;let a={get x(){return ++n},y:1};let b=Object.defineProperties({},Object.getOwnPropertyDescriptors(a));[n,b.x,n,b.y].join('/')"),"0/1/1/1")
+}
+#[test]
+fn splice_moves_overlapping_tails_and_preserves_holes() {
+    assert_eq!(js("let a=[0,1,,3];let b=a.splice(-3,1,7,9);[b.length,3 in a,a.some(x=>x===7),a.join('+'),a.splice(2).length,a.length].join('/')"),"1/false/true/0+7+9++3/3/2")
+}
+
+#[test]
+fn from_entries_overwrites_keys_and_preserves_symbol_identity() {
+    assert_eq!(js("let k=Symbol();let o=Object.fromEntries([[k,4],['x',1],['x',2],['__proto__',8]]);[o[k],o.x,o.__proto__].join('/')"),"4/2/8")
+}
+
+#[test]
+fn array_holes_survive_slice_and_map() {
+    assert_eq!(js("let n=0;let a=[,undefined,,].slice().map(x=>++n);[a.length,n,0 in a,1 in a,2 in a].join('/')"),"3/1/false/true/false")
+}
+
+#[test]
+fn spread_uses_iterators_for_arrays_collections_and_arguments() {
+    assert_eq!(js("let a=[3,4];let i=a.values();i.next();a.push(7);let b=[,...new Set([2,2,3]),...i];[0 in b,b.join('-'),Math.max(...new Set([3,5])),Object.fromEntries(a.entries())[1]].join('/')"),"false/-2-3-4-7/5/4")
+}
+
+#[test]
+fn aggregate_errors_preserve_cause_and_prototype() {
+    assert_eq!(js("let e=new AggregateError(new Set(['x','y']),'msg',{cause:5});[e instanceof Error,e instanceof AggregateError,Object.getPrototypeOf(e)===AggregateError.prototype,e.errors.join('-'),e.message,e.cause].join('/')"),"true/true/true/x-y/msg/5")
+}
+
+#[test]
+fn date_parse_accounts_for_offset_leap_day_and_fraction() {
+    assert_eq!(js("let parse=Date.parse; [parse('1970-01-01T01:00+01:00'),parse('1969-12-31T23:59:59.999Z'),new Date('2000-02-29T24:00:00Z').toISOString(),parse('2026-01-01T24:01Z'),parse('2026-13'),parse('2025-01-01T10:10:01.2Z')%1000].join('/')"),"0/-1/2000-03-01T00:00:00.000Z/NaN/NaN/200")
+}
+
+#[test]
+fn prototype_membership_follows_explicit_and_intrinsic_links() {
+    assert_eq!(js("let a={},b=Object.create(a);let p=Object.prototype;[p.hasOwnProperty('isPrototypeOf'),p.isPrototypeOf(b),a.isPrototypeOf(b),p.isPrototypeOf(Object.create(null)),p.isPrototypeOf(p)].join('/')"),"true/true/true/false/false")
+}
+
+#[test]
+fn iterator_accessors_override_intrinsic_array_iteration() {
+    assert_eq!(js("let a=[8];Object.defineProperty(a,Symbol.iterator,{get(){throw 42}});let reason=0;try{Object.fromEntries(a)}catch(e){reason=e};reason"),"42")
+}
+
+#[test]
+fn language_sensitive_sorting_and_detached_collator() {
+    assert_eq!(js("let c=new Intl.Collator('sv',{numeric:true});let cmp=c.compare;[cmp('ä','z')>0,cmp('2','10')<0,c.resolvedOptions().numeric,c instanceof Intl.Collator,typeof cmp,Intl.Collator('de',{sensitivity:'base'}).compare('a','ä'),Intl.getCanonicalLocales(['en-us','en-US','de']).join('+')].join('/')"),"true/true/true/true/function/0/en-US+de")
+}
+
+#[test]
+fn prefix_number_parsers_accept_partial_inputs_and_radices() {
+    assert_eq!(js("let read=Number.parseInt;[read('  -0X1a!'),read('013'),parseInt({toString(){return '101z'}},2),parseInt('1',37),parseFloat('-.5e+02px'),parseFloat('3e-'),Number.parseFloat('0x1'),1/parseInt('-0')].join('/')"),"-26/13/5/NaN/-50/3/0/-Infinity")
+}
+
+#[test]
+fn string_search_uses_utf16_and_preserves_regex_position() {
+    assert_eq!(js("let pat=/x/g;pat.lastIndex=7;['😀x'.search(pat),pat.lastIndex,'ax'.search(/x/y),'demo'.search(),'abcd'.search('cd')].join('/')"),"2/7/-1/0/2")
+}
+
+#[test]
+fn decimal_grouping_respects_locale_digits_and_rounding() {
+    assert_eq!(js("let n=12345.555;let o={maximumFractionDigits:2};[n.toLocaleString('de-DE',o),n.toLocaleString('en-US',o),(1).toLocaleString('en',{minimumFractionDigits:2}),({toString(){return 'ok'}}).toLocaleString()].join('/')"),"12.345,56/12,345.56/1.00/ok")
+}
+
+#[test]
+fn percent_formatting_scales_before_rounding() {
+    assert_eq!(js("let n=.125;[n.toLocaleString('en-US',{style:'percent'}),n.toLocaleString('ru-RU',{style:'percent',minimumFractionDigits:1})].join('/')"),"13%/12,5\u{a0}%")
+}
+
+#[test]
+fn arguments_are_retained_by_lexical_arrows() {
+    assert_eq!(js("function outer(x){return ()=>arguments[0]}function f(y){return y*2}let get=outer(7);f(1)+get()"),"9")
+}
+
+#[test]
+fn function_prototype_is_stable_and_can_be_reassigned_before_first_use() {
+    assert_eq!(js("function F(){}function G(){}let proto={id:9};G.prototype=proto;let f=new F();[F.hasOwnProperty('prototype'),'prototype' in F,delete F.prototype,f.constructor===F,f instanceof F,F.prototype===Object.getPrototypeOf(f),new G().id,Object.keys(F).length].join('/')"),"true/true/false/true/true/true/9/0")
+}
+
+#[test]
+fn string_search_positions_are_code_units_and_allow_overlap() {
+    assert_eq!(js("['😀aaa'.lastIndexOf('aa',2),'😀aaa'.lastIndexOf('aa',NaN),'aaa'.includes('aa',2),'abc'.endsWith('b',2),'abc'.startsWith('bc',1),'abc'.lastIndexOf('',-4)].join('/')"),"2/3/false/true/true/0")
+}
+#[test]
+fn collections_require_construction_even_through_apply() {
+    assert_eq!(
+        js("let caught=false;try{Map.apply(null,[])}catch(e){caught=e instanceof TypeError}caught"),
+        "true"
+    )
+}

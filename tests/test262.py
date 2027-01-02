@@ -93,6 +93,28 @@ def async_cases(root, promises):
         yield path
 
 
+def builtin_cases(root):
+    # Positive synchronous cases using just sta.js and assert.js. Keep this
+    # list fixed across runs, including groups with unsupported semantics.
+    groups = [
+        "built-ins/parseInt", "built-ins/parseFloat", "built-ins/Date/parse",
+        "built-ins/Object/fromEntries", "built-ins/Object/getOwnPropertyDescriptors",
+        "built-ins/Array/prototype/splice", "built-ins/Array/prototype/some",
+        "built-ins/Array/prototype/findIndex", "built-ins/Array/prototype/values",
+        "built-ins/AggregateError", "intl402/Collator", "intl402/Intl/getCanonicalLocales",
+    ]
+    for group in groups:
+        directory = root / "test" / group
+        if not directory.is_dir():
+            raise SystemExit(f"Missing Test262 directory {directory}")
+        for path in sorted(directory.rglob("*.js")):
+            source = path.read_text()
+            metadata = source.split("/*---", 1)[-1].split("---*/", 1)[0]
+            if re.search(r"negative:|includes:|onlyStrict|module|async|generated|raw", metadata):
+                continue
+            yield path
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", type=Path)
@@ -101,13 +123,22 @@ if __name__ == "__main__":
                         help="run the positive async await expression group with Glacier JS")
     mode.add_argument("--promises", action="store_true",
                       help="run positive async Promise tests without extra harness files")
+    mode.add_argument("--builtins", action="store_true",
+                      help="test selected positive built-ins and Intl cases using the upstream assert.js")
     args = parser.parse_args()
     args.asynchronous |= args.promises
-    tests = list(async_cases(args.suite, args.promises) if args.asynchronous else cases(args.suite))
+    if args.builtins:
+        tests = list(builtin_cases(args.suite))
+    elif args.asynchronous:
+        tests = list(async_cases(args.suite, args.promises))
+    else:
+        tests = list(cases(args.suite))
     if not tests:
         raise SystemExit("No tests selected")
     with tempfile.TemporaryDirectory() as workdir:
         prelude = (args.suite / "harness/sta.js").read_text()
+        if args.builtins:
+            prelude += "\n" + (args.suite / "harness/assert.js").read_text()
         if args.asynchronous:
             prelude += "\n" + ASYNC_HARNESS
         scripts = []

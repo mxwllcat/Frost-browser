@@ -22,11 +22,11 @@ impl<'a, H: Host> Vm<'a, H> {
         let Object(id) = class else {
             return Err("invalid constructor".into());
         };
-        let Object(proto) = self.property(id, "prototype") else {
+        let Object(proto) = self.constructor_prototype(id) else {
             return Err("invalid class prototype".into());
         };
         let parent_proto = if let Object(base) = parent {
-            let parent_proto = self.property(base, "prototype");
+            let parent_proto = self.constructor_prototype(base);
             self.objects[id].prototype = Some(base);
             if let Object(base_proto) = parent_proto {
                 self.objects[proto].prototype = Some(base_proto)

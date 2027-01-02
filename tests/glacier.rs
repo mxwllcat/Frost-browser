@@ -686,3 +686,14 @@ fn traversal_skips_containers_and_prunes_rejected_subtrees() {
     )]);
     assert_eq!(result[0][0], "shown,true,true", "{result:?}")
 }
+
+#[test]
+fn url_parse_returns_a_live_url_or_null() {
+    let page = worker(&[document(
+        r#"<script>
+      let url=URL.parse("../file?q=1","https://example.test/a/b");
+      console.log(url.href,url.searchParams.get("q"),URL.parse("/file")===null,URL.parse("a","bad")===null);
+    </script>"#,
+    )]);
+    assert_eq!(page[0][2][0], "https://example.test/file?q=1 1 true true");
+}

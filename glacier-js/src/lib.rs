@@ -2,6 +2,7 @@
 mod class;
 mod collections;
 mod date;
+mod intl;
 mod json;
 mod lexer;
 mod modules;
@@ -9,6 +10,7 @@ mod numeric;
 mod parser;
 mod promise;
 use promise::{AsyncRun, Tasks};
+mod strings;
 mod value;
 use indexmap::IndexMap;
 use parser::{Id, Node};
@@ -69,11 +71,16 @@ pub trait Host {
 impl Host for () {}
 
 #[derive(Default)]
-struct Scope<'a> {
+struct ModuleSlots {
     uninitialized: std::collections::HashSet<usize>,
-    module_root: bool,
-    var_slots: HashMap<&'a str, usize>,
     imports: HashMap<usize, (usize, usize)>,
+}
+
+#[derive(Default)]
+struct Scope<'a> {
+    // Only module roots need live imports and temporal dead zone state.
+    module: Option<Box<ModuleSlots>>,
+    var_slots: Option<Box<HashMap<&'a str, usize>>>,
     parent: Option<usize>,
     strict: bool,
     // Most JS scopes have only a few bindings. A numeric slot lets
@@ -88,9 +95,12 @@ struct ObjectData<'a> {
     fields: IndexMap<String, Value>,
     closure: Option<(Id, usize)>,
     date: Option<f64>,
-    primitive: Option<Value>,
+    // Only boxed primitive wrappers need the payload. Ordinary objects keep one pointer.
+    primitive: Option<Box<Value>>,
     length: Option<u32>,
     prototype: Option<usize>,
+    null_prototype: bool,
+    constructor_prototype: bool,
     error: Option<&'static str>,
     sealed: bool,
     frozen: bool,
@@ -166,6 +176,8 @@ pub struct Vm<'a, H> {
     error_protos: HashMap<&'static str, usize>,
     collections: HashMap<usize, collections::Collection>,
     collection_prototypes: HashMap<&'static str, usize>,
+    collators: HashMap<usize, intl::Comparison>,
+    array_iterators: HashMap<usize, (usize, u32, &'static str)>,
     collection_iterators: HashMap<usize, (usize, usize, &'static str)>,
     native_slots: HashMap<&'static str, usize>,
     native_names: HashMap<usize, &'static str>,
@@ -222,6 +234,8 @@ impl<'a, H: Host> Vm<'a, H> {
             error_protos: Default::default(),
             collections: Default::default(),
             collection_prototypes: Default::default(),
+            collators: Default::default(),
+            array_iterators: Default::default(),
             collection_iterators: Default::default(),
             native_slots: Default::default(),
             native_names: Default::default(),
@@ -286,7 +300,7 @@ impl<'a, H: Host> Vm<'a, H> {
         self.scopes[env]
             .bindings
             .extend([("import.meta", meta, true), ("this", Undefined, true)]);
-        self.scopes[env].module_root = true;
+        self.scopes[env].module = Some(Box::default());
         self.program = program;
         let Node::Block(items) = &program.nodes[program.root] else {
             return Err("invalid module body".into());
@@ -300,7 +314,12 @@ impl<'a, H: Host> Vm<'a, H> {
                 for &(name, _) in vars {
                     let scope = &mut self.scopes[env];
                     if *kind != "var" {
-                        scope.uninitialized.insert(scope.bindings.len());
+                        scope
+                            .module
+                            .as_mut()
+                            .unwrap()
+                            .uninitialized
+                            .insert(scope.bindings.len());
                     }
                     scope.bindings.push((name, Undefined, *kind == "const"));
                 }
@@ -319,7 +338,7 @@ impl<'a, H: Host> Vm<'a, H> {
                 } else {
                     scope.bindings.push((alias, Undefined, true));
                 }
-                scope.uninitialized.insert(slot);
+                scope.module.as_mut().unwrap().uninitialized.insert(slot);
             }
         }
         for &(name, alias) in &program.exports {
@@ -361,9 +380,19 @@ impl<'a, H: Host> Vm<'a, H> {
                         .0
                         .get(name)
                         .ok_or_else(|| format!("missing export {name}"))?;
-                    self.scopes[env].imports.insert(slot, location);
+                    self.scopes[env]
+                        .module
+                        .as_mut()
+                        .unwrap()
+                        .imports
+                        .insert(slot, location);
                 }
-                self.scopes[env].uninitialized.remove(&slot);
+                self.scopes[env]
+                    .module
+                    .as_mut()
+                    .unwrap()
+                    .uninitialized
+                    .remove(&slot);
                 slot += 1;
             }
         }
@@ -386,7 +415,9 @@ impl<'a, H: Host> Vm<'a, H> {
 
     fn resolve_slot(&self, mut env: usize, mut index: usize) -> Option<(usize, usize)> {
         for _ in 0..=self.scopes.len() {
-            let scope = &self.scopes[env];
+            let Some(scope) = &self.scopes[env].module else {
+                return Some((env, index));
+            };
             if scope.uninitialized.contains(&index) {
                 return None;
             }
@@ -458,6 +489,37 @@ impl<'a, H: Host> Vm<'a, H> {
         self.object(data)
     }
 
+    fn array_step(&mut self, name: &str, receiver: Value) -> Result<Value> {
+        if name == "Array.iterator" {
+            return Ok(receiver);
+        }
+        {
+            let Object(i) = receiver else {
+                return self.raise("TypeError", "expected iterator");
+            };
+            let Some((id, pos, op)) = self.array_iterators.get_mut(&i) else {
+                return self.raise("TypeError", "expected iterator");
+            };
+            let (id, index, op) = (*id, *pos, *op);
+            if index >= self.objects[id].length.unwrap_or_default() {
+                *pos = u32::MAX;
+                return Ok(self.iterator_result(Undefined, true));
+            }
+            *pos += 1;
+            let key = Number(index as f64);
+            let value = if op == "keys" {
+                key
+            } else {
+                let val = self.get_js(Object(id), &index.to_string())?;
+                if op == "entries" {
+                    self.list_value(vec![key, val])
+                } else {
+                    val
+                }
+            };
+            return Ok(self.iterator_result(value, false));
+        }
+    }
     fn array_method(&mut self, operation: &str, id: usize, args: Vec<Value>) -> Result<Value> {
         let length = self.objects[id].length.ok_or("expected array")?;
         if length > 100_000 {
@@ -557,6 +619,65 @@ impl<'a, H: Host> Vm<'a, H> {
                 self.objects[id].length = Some(len);
                 Ok(Number(len as f64))
             }
+            "splice" => {
+                let relative = args.first().map_or(Ok(0.), Value::number)?.trunc() as i64;
+                let start = if relative < 0 {
+                    (length as i64 + relative).max(0) as u32
+                } else {
+                    relative.min(length as i64) as u32
+                };
+                let remove = match args.get(1) {
+                    None if args.is_empty() => 0,
+                    None => length - start,
+                    Some(count) => (count.number()? as u32).min(length - start),
+                };
+                let insert = args.len().saturating_sub(2) as u32;
+                let new_len = length - remove + insert;
+                if new_len > 100000 {
+                    return Err("array operation limit".into());
+                }
+                if self.objects[id].frozen || self.objects[id].sealed {
+                    return self.raise("TypeError", "cannot splice immutable array");
+                }
+                self.fuel = self
+                    .fuel
+                    .checked_sub((length - start) as usize)
+                    .ok_or("array operation limit")?;
+                let mut removed = ObjectData {
+                    length: Some(remove),
+                    ..Default::default()
+                };
+                let array = &mut self.objects[id];
+                for k in 0..remove {
+                    if let Some(value) = array.fields.swap_remove(&(start + k).to_string()) {
+                        removed.fields.insert(k.to_string(), value);
+                    }
+                }
+                if insert != remove {
+                    // Move the tail backwards when growing so overlapping
+                    // ranges preserve values and holes.
+                    for k in 0..length - start - remove {
+                        let from = if insert > remove {
+                            length - k - 1
+                        } else {
+                            start + remove + k
+                        };
+                        let to = (from - remove + insert).to_string();
+                        if let Some(value) = array.fields.swap_remove(&from.to_string()) {
+                            array.fields.insert(to, value);
+                        } else {
+                            array.fields.swap_remove(&to);
+                        }
+                    }
+                }
+                for (index, value) in args.into_iter().skip(2).enumerate() {
+                    array
+                        .fields
+                        .insert((start as usize + index).to_string(), value);
+                }
+                array.length = Some(new_len);
+                Ok(self.object(removed))
+            }
             "shift" | "unshift" => {
                 let len = length as usize;
                 self.fuel = self.fuel.checked_sub(len).ok_or("array operation limit")?;
@@ -617,10 +738,19 @@ impl<'a, H: Host> Vm<'a, H> {
                         None | Some(Undefined) => length,
                         Some(end) => position(end)?,
                     };
-                    let values = (start..end)
-                        .map(|i| self.property(id, &i.to_string()))
-                        .collect();
-                    return Ok(self.list_value(values));
+                    let mut result = ObjectData {
+                        length: Some(end.saturating_sub(start)),
+                        ..Default::default()
+                    };
+                    for i in start..end {
+                        let key = i.to_string();
+                        if self.objects[id].fields.contains_key(&key) {
+                            result
+                                .fields
+                                .insert((i - start).to_string(), self.get_js(Object(id), &key)?);
+                        }
+                    }
+                    return Ok(self.object(result));
                 }
                 let target = args.first().unwrap_or(&Undefined);
                 for i in start..length {
@@ -656,20 +786,19 @@ impl<'a, H: Host> Vm<'a, H> {
                     .shift_remove(&(length - 1).to_string())
                     .unwrap_or(Undefined))
             }
-            "join" | "toString" => {
-                let sep =
-                    if operation == "toString" || matches!(args.first(), None | Some(Undefined)) {
-                        ",".to_owned()
-                    } else {
-                        args[0].text()?
-                    };
+            "join" | "toString" | "toLocaleString" => {
+                let sep = if operation != "join" || matches!(args.first(), None | Some(Undefined)) {
+                    ",".to_owned()
+                } else {
+                    args[0].text()?
+                };
                 let mut out = String::new();
                 for i in 0..length {
                     let v = self.property(id, &i.to_string());
                     let s = if matches!(v, Undefined | Null) {
                         String::new()
                     } else {
-                        v.text()?
+                        self.as_string(v)?
                     };
                     if out.len() + s.len() + sep.len() > 8 * 1024 * 1024 {
                         return Err("string limit".into());
@@ -717,9 +846,51 @@ impl<'a, H: Host> Vm<'a, H> {
                     None => self.raise("TypeError", "empty array without initial value"),
                 }
             }
+            "some" | "every" | "find" | "findIndex" => {
+                let callback = args.first().cloned().unwrap_or(Undefined);
+                if !self.callable(&callback) {
+                    return self.raise("TypeError", "expected function");
+                }
+                let this = args.get(1).cloned().unwrap_or(Undefined);
+                for i in 0..length {
+                    let key = i.to_string();
+                    if matches!(operation, "some" | "every")
+                        && !self.objects[id].fields.contains_key(&key)
+                    {
+                        continue;
+                    }
+                    let value = self.get_js(Object(id), &key)?;
+                    let hit = self
+                        .call(
+                            callback.clone(),
+                            vec![value.clone(), Number(i as f64), Object(id)],
+                            this.clone(),
+                        )?
+                        .truth();
+                    if hit != (operation == "every") {
+                        return Ok(match operation {
+                            "find" => value,
+                            "findIndex" => Number(i as f64),
+                            _ => Bool(hit),
+                        });
+                    }
+                }
+                Ok(match operation {
+                    "find" => Undefined,
+                    "findIndex" => Number(-1.),
+                    "every" => Bool(true),
+                    _ => Bool(false),
+                })
+            }
             "map" | "forEach" | "filter" => {
-                let mut results = vec![];
-                let callback = args.first().ok_or("missing callback")?.clone();
+                let mut results = ObjectData {
+                    length: Some(0),
+                    ..Default::default()
+                };
+                let callback = args.first().cloned().unwrap_or(Undefined);
+                if !self.callable(&callback) {
+                    return self.raise("TypeError", "expected function");
+                }
                 for i in 0..length {
                     let key = i.to_string();
                     if !self.objects[id].fields.contains_key(&key) {
@@ -732,15 +903,22 @@ impl<'a, H: Host> Vm<'a, H> {
                         args.get(1).cloned().unwrap_or(Undefined),
                     )?;
                     if operation == "map" {
-                        results.push(result)
+                        results.fields.insert(key, result);
                     } else if operation == "filter" && result.truth() {
-                        results.push(value)
+                        results
+                            .fields
+                            .insert(results.fields.len().to_string(), value);
                     }
                 }
                 if operation == "forEach" {
                     Ok(Undefined)
                 } else {
-                    Ok(self.list_value(results))
+                    results.length = Some(if operation == "map" {
+                        length
+                    } else {
+                        results.fields.len() as u32
+                    });
+                    Ok(self.object(results))
                 }
             }
             _ => Err(format!("unsupported array method {operation}")),
@@ -771,7 +949,11 @@ impl<'a, H: Host> Vm<'a, H> {
     }
     fn lookup(&self, mut env: usize, name: &str) -> Option<(usize, usize)> {
         loop {
-            if let Some(&slot) = self.scopes[env].var_slots.get(name) {
+            if let Some(&slot) = self.scopes[env]
+                .var_slots
+                .as_ref()
+                .and_then(|slots| slots.get(name))
+            {
                 return Some((env, slot));
             }
             if let Some(slot) = self.scopes[env].bindings.iter().rposition(|b| b.0 == name) {
@@ -965,7 +1147,14 @@ impl<'a, H: Host> Vm<'a, H> {
             fields: IndexMap::from([
                 ("constructor".into(), Builtin("Object")),
                 ("hasOwnProperty".into(), Builtin("Object.hasOwnProperty")),
+                ("isPrototypeOf".into(), Builtin("Object.isPrototypeOf")),
                 ("toString".into(), Builtin("Object.toString")),
+                ("toLocaleString".into(), Builtin("Object.toLocaleString")),
+                (
+                    "propertyIsEnumerable".into(),
+                    Builtin("Object.propertyIsEnumerable"),
+                ),
+                ("valueOf".into(), Builtin("Object.valueOf")),
             ]),
             ..Default::default()
         }) else {
@@ -979,7 +1168,12 @@ impl<'a, H: Host> Vm<'a, H> {
             Object(i) => self.objects[*i]
                 .fields
                 .keys()
-                .filter(|k| !k.starts_with('\0'))
+                .filter(|k| {
+                    !k.starts_with('\0')
+                        && Some(*i) != self.object_proto
+                        && !(k.as_str() == "prototype" && self.objects[*i].constructor_prototype)
+                        && !(k.as_str() == "name" && self.objects[*i].closure.is_some())
+                })
                 .cloned()
                 .collect(),
             Text(s) if s.len() > 100000 => return Err("key count limit".into()),
@@ -989,6 +1183,20 @@ impl<'a, H: Host> Vm<'a, H> {
             Host(id) => self.host.keys(*id)?,
             _ => vec![],
         })
+    }
+    // A normal function owns a non-enumerable prototype even if never
+    // constructed. Allocate its identity only on the first observable read.
+    fn constructor_prototype(&mut self, id: usize) -> Value {
+        if self.objects[id].constructor_prototype
+            && !self.objects[id].fields.contains_key("prototype")
+        {
+            let proto = self.object(ObjectData {
+                fields: IndexMap::from([("constructor".into(), Object(id))]),
+                ..Default::default()
+            });
+            self.objects[id].fields.insert("prototype".into(), proto);
+        }
+        self.property(id, "prototype")
     }
     fn property(&self, mut id: usize, key: &str) -> Value {
         loop {
@@ -1000,6 +1208,15 @@ impl<'a, H: Host> Vm<'a, H> {
                 return value.clone();
             }
             let Some(proto) = obj.prototype else {
+                if !obj.null_prototype && self.object_proto != Some(id) {
+                    if let Some(proto) = self.object_proto {
+                        return self.objects[proto]
+                            .fields
+                            .get(key)
+                            .cloned()
+                            .unwrap_or(Undefined);
+                    }
+                }
                 return Undefined;
             };
             id = proto;
@@ -1069,6 +1286,9 @@ impl<'a, H: Host> Vm<'a, H> {
             "undefined" => Undefined,
             "NaN" => Number(f64::NAN),
             "Infinity" => Number(f64::INFINITY),
+            "AggregateError" => Builtin("AggregateError"),
+            "SyntaxError" => Builtin("SyntaxError"),
+            "EvalError" => Builtin("EvalError"),
             "Error" => Builtin("Error"),
             "ReferenceError" => Builtin("ReferenceError"),
             "TypeError" => Builtin("TypeError"),
@@ -1092,12 +1312,15 @@ impl<'a, H: Host> Vm<'a, H> {
             "Number" => Builtin("Number"),
             "String" => Builtin("String"),
             "Boolean" => Builtin("Boolean"),
+            "Intl" => Builtin("Intl"),
             "JSON" => Builtin("JSON"),
             "Math" => Builtin("Math"),
             "Array" => Builtin("Array"),
             "Symbol" => Builtin("Symbol"),
             "Promise" => Builtin("Promise"),
             "queueMicrotask" => Builtin("Promise.queue"),
+            "parseInt" => Builtin("parseInt"),
+            "parseFloat" => Builtin("parseFloat"),
             "isNaN" => Builtin("isNaN"),
             "isFinite" => Builtin("isFinite"),
             _ => return None,
@@ -1109,6 +1332,34 @@ impl<'a, H: Host> Vm<'a, H> {
         }
         None
     }
+    fn array_member(key: &str) -> Value {
+        match key {
+            "\0symbol:0" | "values" => Builtin("Array.values"),
+            "keys" => Builtin("Array.keys"),
+            "entries" => Builtin("Array.entries"),
+            "join" => Builtin("Array.join"),
+            "forEach" => Builtin("Array.forEach"),
+            "splice" => Builtin("Array.splice"),
+            "unshift" => Builtin("Array.unshift"),
+            "pop" => Builtin("Array.pop"),
+            "includes" => Builtin("Array.includes"),
+            "concat" => Builtin("Array.concat"),
+            "reduceRight" => Builtin("Array.reduceRight"),
+            "indexOf" => Builtin("Array.indexOf"),
+            "shift" => Builtin("Array.shift"),
+            "slice" => Builtin("Array.slice"),
+            "push" => Builtin("Array.push"),
+            "map" => Builtin("Array.map"),
+            "some" => Builtin("Array.some"),
+            "every" => Builtin("Array.every"),
+            "find" => Builtin("Array.find"),
+            "findIndex" => Builtin("Array.findIndex"),
+            "filter" => Builtin("Array.filter"),
+            "reduce" => Builtin("Array.reduce"),
+            "sort" => Builtin("Array.sort"),
+            _ => Undefined,
+        }
+    }
     fn get_js(&mut self, receiver: Value, key: &str) -> Result<Value> {
         if let Object(id) = receiver {
             if key == "size" {
@@ -1116,24 +1367,6 @@ impl<'a, H: Host> Vm<'a, H> {
                     if !data.weak() {
                         return Ok(Number(data.size as f64));
                     }
-                }
-            }
-            if self.objects[id].length.is_some() {
-                let method = match key {
-                    "join" => Builtin("Array.join"),
-                    "forEach" => Builtin("Array.forEach"),
-                    "indexOf" => Builtin("Array.indexOf"),
-                    "shift" => Builtin("Array.shift"),
-                    "slice" => Builtin("Array.slice"),
-                    "push" => Builtin("Array.push"),
-                    "map" => Builtin("Array.map"),
-                    "filter" => Builtin("Array.filter"),
-                    "reduce" => Builtin("Array.reduce"),
-                    "sort" => Builtin("Array.sort"),
-                    _ => Undefined,
-                };
-                if method != Undefined && self.property(id, key) == Undefined {
-                    return Ok(method);
                 }
             }
             if key == "constructor" && !self.objects[id].fields.contains_key(key) {
@@ -1148,33 +1381,72 @@ impl<'a, H: Host> Vm<'a, H> {
                 }
             }
         }
-        let id = match receiver {
-            Object(n) => (Some(n), 0, key.to_string()),
-            Host(k) => (None, k, key.to_string()),
-            _ => return Err("expected receiver".into()),
-        };
-        // Invoke an inherited getter with the original receiver. Stop at
-        // the first own data property even when its value is undefined.
-        let mut candidate = id.0;
-        while let Some(index) = candidate {
-            if self
-                .accessors
-                .contains_key(&(Some(index), 0, key.to_string()))
-                || self.objects[index].fields.contains_key(key)
-            {
-                break;
+        // A data property shadows any inherited getter, even when its
+        // value is undefined. Reuse the lookup key along the whole chain.
+        if let Object(id) = receiver {
+            let mut slot = (!self.accessors.is_empty()).then(|| (Some(id), 0, key.to_string()));
+            let mut cursor = Some(id);
+            while let Some(i) = cursor {
+                if let Some(ref mut location) = slot {
+                    location.0 = Some(i);
+                    if let Some(getter) = self.accessors.get(location).cloned() {
+                        if getter == Undefined {
+                            return Ok(Undefined);
+                        }
+                        return self.call(getter, vec![], receiver);
+                    }
+                }
+                if let Some(&(env, index)) = self.namespaces.get(&i).and_then(|ns| ns.get(key)) {
+                    return Ok(self.binding(env, index));
+                }
+                if key == "prototype" && self.objects[i].constructor_prototype {
+                    return Ok(self.constructor_prototype(i));
+                }
+                let obj = &self.objects[i];
+                if let Some(value) = obj.fields.get(key) {
+                    return Ok(value.clone());
+                }
+                cursor = obj.prototype;
             }
-            candidate = self.objects[index].prototype
-        }
-        let id = (candidate.or(id.0), id.1, id.2);
-        if let Some(getter) = self.accessors.get(&id).cloned() {
-            if getter == Undefined {
-                return Ok(Undefined);
+            if self.objects[id].length.is_some() {
+                let method = Self::array_member(key);
+                if method != Undefined {
+                    return Ok(method);
+                }
             }
-            return self.call(getter, vec![], receiver);
+            if !self.objects[id].null_prototype && self.object_proto != Some(id) {
+                if self.object_proto.is_none()
+                    && matches!(
+                        key,
+                        "toLocaleString" | "isPrototypeOf" | "propertyIsEnumerable"
+                    )
+                {
+                    self.object_prototype();
+                }
+                if let Some(proto) = self.object_proto {
+                    return Ok(self.objects[proto]
+                        .fields
+                        .get(key)
+                        .cloned()
+                        .unwrap_or(Undefined));
+                }
+            }
+            return Ok(Undefined);
         }
         match receiver {
             Host(handle) => {
+                if !self.accessors.is_empty() {
+                    if let Some(getter) = self
+                        .accessors
+                        .get(&(None, handle, key.to_string()))
+                        .cloned()
+                    {
+                        if getter == Undefined {
+                            return Ok(Undefined);
+                        }
+                        return self.call(getter, vec![], receiver);
+                    }
+                }
                 if let Some(slot) = self.window_slot(handle, key) {
                     return Ok(self.binding(0, slot));
                 }
@@ -1184,8 +1456,7 @@ impl<'a, H: Host> Vm<'a, H> {
                 }
                 Ok(value)
             }
-            Object(i) => Ok(self.property(i, key)),
-            _ => unreachable!(),
+            _ => Err("expected receiver".into()),
         }
     }
     fn read(&mut self, place: &Place) -> Result<Value> {
@@ -1231,7 +1502,11 @@ impl<'a, H: Host> Vm<'a, H> {
                     return self.raise("TypeError", "module namespace is immutable");
                 }
                 let obj = &mut self.objects[id];
-                if obj.frozen || obj.sealed && !obj.fields.contains_key(&key) {
+                if obj.frozen
+                    || obj.sealed
+                        && !obj.fields.contains_key(&key)
+                        && !(key == "prototype" && obj.constructor_prototype)
+                {
                     return Ok(value);
                 }
                 if let Some(len) = &mut obj.length {
@@ -1303,10 +1578,32 @@ impl<'a, H: Host> Vm<'a, H> {
             }
         }
         if let Builtin(name) = callee {
+            if matches!(name, "Map" | "Set" | "WeakMap" | "WeakSet") {
+                return self.raise("TypeError", "collection requires new");
+            }
+            if let Some(op) = name.strip_prefix("Intl.") {
+                return self.intl_call(op, args, receiver);
+            }
+            if matches!(name, "Array.iterator" | "Array.next") {
+                return self.array_step(name, receiver);
+            }
             if let Some(method) = name.strip_prefix("Array.") {
                 if method != "isArray" {
                     if let Object(id) = receiver {
                         if self.objects[id].length.is_some() {
+                            if matches!(method, "values" | "keys" | "entries") {
+                                let iterator = self.object(ObjectData {
+                                    fields: IndexMap::from([
+                                        ("next".into(), Builtin("Array.next")),
+                                        (Symbol(0).key()?, Builtin("Array.iterator")),
+                                    ]),
+                                    ..Default::default()
+                                });
+                                if let Object(i) = iterator {
+                                    self.array_iterators.insert(i, (id, 0, method));
+                                }
+                                return Ok(iterator);
+                            }
                             return self.array_method(method, id, args);
                         }
                     }
@@ -1500,12 +1797,69 @@ impl<'a, H: Host> Vm<'a, H> {
             let items = serde_json::from_str::<Vec<String>>(&data).map_err(|e| e.to_string())?;
             return Ok(self.list_value(items.into_iter().map(Text).collect()));
         }
+        if callee == Builtin("Object.valueOf") {
+            return match receiver {
+                Null | Undefined => self.raise("TypeError", "missing object"),
+                Host(_) | Builtin(_) | Object(_) => Ok(receiver),
+                _ => Ok(self.object(ObjectData {
+                    primitive: Some(Box::new(receiver)),
+                    ..Default::default()
+                })),
+            };
+        }
+        if callee == Builtin("Object.isPrototypeOf") {
+            let mut item = args.first().cloned().unwrap_or(Undefined);
+            if !matches!(item, Object(_) | Host(_) | Builtin(_)) {
+                return Ok(Bool(false));
+            }
+            if matches!(receiver, Undefined | Null) {
+                return self.raise("TypeError", "missing prototype");
+            }
+            for _ in 0..=self.objects.len() + 3 {
+                item = self.call(Builtin("Object.getPrototypeOf"), vec![item], Undefined)?;
+                if item == Null {
+                    return Ok(Bool(false));
+                }
+                if item == receiver {
+                    return Ok(Bool(true));
+                }
+            }
+            return self.raise("TypeError", "cyclic prototype");
+        }
+        if callee == Builtin("Object.propertyIsEnumerable") {
+            let name = args.first().unwrap_or(&Undefined).key()?;
+            return Ok(Bool(match receiver {
+                Object(i) => {
+                    self.object_proto != Some(i)
+                        && !(name == "prototype" && self.objects[i].constructor_prototype)
+                        && !(name == "name" && self.objects[i].closure.is_some())
+                        && (self.objects[i].fields.contains_key(&name)
+                            || self.accessors.contains_key(&(Some(i), 0, name)))
+                }
+                Host(i) => self.host.keys(i)?.contains(&name),
+                Text(s) => name
+                    .parse::<usize>()
+                    .is_ok_and(|k| k < s.encode_utf16().count()),
+                Undefined | Null => return self.raise("TypeError", "missing object"),
+                _ => false,
+            }));
+        }
+        if callee == Builtin("Object.hasOwn") {
+            let base = args.first().cloned().unwrap_or(Undefined);
+            return self.call(
+                Builtin("Object.hasOwnProperty"),
+                vec![args.get(1).cloned().unwrap_or(Undefined)],
+                base,
+            );
+        }
         if callee == Builtin("Object.hasOwnProperty") {
             let name = args.first().unwrap_or(&Undefined).key()?;
             return Ok(Bool(match receiver {
                 Null | Undefined => return self.raise("TypeError", "missing object"),
                 Object(i) => {
                     self.objects[i].fields.contains_key(&name)
+                        || name == "prototype" && self.objects[i].constructor_prototype
+                        || self.accessors.contains_key(&(Some(i), 0, name.clone()))
                         || name == "length" && self.objects[i].length.is_some()
                 }
                 Text(s) => {
@@ -1532,6 +1886,13 @@ impl<'a, H: Host> Vm<'a, H> {
                 ))),
                 other => Ok(Text(other.text()?)),
             };
+        }
+        if callee == Builtin("Object.toLocaleString") {
+            let string = self.get_js(receiver.clone(), "toString")?;
+            if !self.callable(&string) {
+                return self.raise("TypeError", "non-callable toString");
+            }
+            return self.call(string, vec![], receiver);
         }
         if callee == Builtin("Object.toString") {
             let tag = match receiver {
@@ -1589,6 +1950,14 @@ impl<'a, H: Host> Vm<'a, H> {
             let mut keys = self.own_keys(&source)?;
             let mut symbols = vec![];
             if let Object(id) = source {
+                if self.objects[id].constructor_prototype {
+                    keys.push("prototype".into())
+                }
+                if self.objects[id].closure.is_some()
+                    && self.objects[id].fields.contains_key("name")
+                {
+                    keys.push("name".into())
+                }
                 if self.objects[id].length.is_some() {
                     keys.push("length".into())
                 }
@@ -1621,6 +1990,24 @@ impl<'a, H: Host> Vm<'a, H> {
                 out.extend(symbols)
             }
             return Ok(self.list_value(out));
+        }
+        if callee == Builtin("Object.fromEntries") {
+            let entries =
+                self.iterable_values(args.first().unwrap_or(&Undefined), false, &Undefined)?;
+            let mut result = ObjectData::default();
+            for entry in entries {
+                if !matches!(entry, Object(_) | Host(_)) {
+                    return self.raise("TypeError", "expected entry object");
+                }
+                let key = self.get_js(entry.clone(), "0")?;
+                let value = self.get_js(entry, "1")?;
+                let name = match key {
+                    Symbol(_) => key.key()?,
+                    _ => self.as_string(key)?,
+                };
+                result.fields.insert(name, value);
+            }
+            return Ok(self.object(result));
         }
         if matches!(callee, Builtin("Object.entries" | "Object.values")) {
             let source = args.first().cloned().unwrap_or(Undefined);
@@ -1681,7 +2068,8 @@ impl<'a, H: Host> Vm<'a, H> {
             return Ok(target);
         }
         if matches!(callee, Builtin("regexp.test" | "regexp.exec")) {
-            let text = args.first().unwrap_or(&Undefined).text()?;
+            let input = args.first().cloned().unwrap_or(Undefined);
+            let text = self.as_string(input)?;
             return self.regexp_execute(receiver, text, callee == Builtin("regexp.test"));
         }
         if callee == Builtin("web:languageList") {
@@ -1751,7 +2139,10 @@ impl<'a, H: Host> Vm<'a, H> {
                         .native_names
                         .get(&id)
                         .map_or(Object(id), |name| Builtin(name)),
-                    None => Null,
+                    None if self.object_proto == Some(i) || self.objects[i].null_prototype => Null,
+                    None if self.objects[i].length.is_some() => self.native_prototype("Array"),
+                    None if self.callable(&first) => self.native_prototype("Function"),
+                    None => self.object_prototype(),
                 });
             }
             let value = if callee == Builtin("Object.create") {
@@ -1767,6 +2158,7 @@ impl<'a, H: Host> Vm<'a, H> {
             };
             if callee == Builtin("Object.create") {
                 let target = self.object(ObjectData {
+                    null_prototype: *value == Null,
                     prototype,
                     ..Default::default()
                 });
@@ -1798,6 +2190,7 @@ impl<'a, H: Host> Vm<'a, H> {
                 self.fuel -= 1;
                 up = self.objects[obj].prototype
             }
+            self.objects[id].null_prototype = *value == Null;
             self.objects[id].prototype = prototype;
             return Ok(first);
         }
@@ -1899,6 +2292,32 @@ impl<'a, H: Host> Vm<'a, H> {
                 Err(_) => self.raise("RangeError", "unsupported BigInt range"),
             };
         }
+        if callee == Builtin("Object.getOwnPropertyDescriptors") {
+            let source = args.first().cloned().unwrap_or(Undefined);
+            if matches!(source, Null | Undefined) {
+                return self.raise("TypeError", "missing object");
+            }
+            let keys = self.call(Builtin("Reflect.ownKeys"), vec![source.clone()], Undefined)?;
+            let Object(id) = keys else { unreachable!() };
+            let len = self.objects[id].length.unwrap_or_default();
+            if len > 100000 {
+                return Err("descriptor limit".into());
+            }
+            let mut data = ObjectData::default();
+            for index in 0..len {
+                let key = self.property(id, &index.to_string());
+                let name = key.key()?;
+                let descriptor = self.call(
+                    Builtin("Object.getOwnPropertyDescriptor"),
+                    vec![source.clone(), key],
+                    Undefined,
+                )?;
+                if descriptor != Undefined {
+                    data.fields.insert(name, descriptor);
+                }
+            }
+            return Ok(self.object(data));
+        }
         if callee == Builtin("Object.getOwnPropertyDescriptor") {
             let name = args.get(1).unwrap_or(&Undefined).key()?;
             let base = args.first().cloned().unwrap_or(Undefined);
@@ -1907,11 +2326,12 @@ impl<'a, H: Host> Vm<'a, H> {
                 Object(i) => {
                     let obj = &self.objects[*i];
                     let length = obj.length.is_some() && name == "length";
+                    let special = length || obj.constructor_prototype && name == "prototype";
                     (
-                        obj.fields.contains_key(&name) || length,
+                        obj.fields.contains_key(&name) || special,
                         obj.frozen,
-                        obj.sealed || length,
-                        !length,
+                        obj.sealed || special,
+                        !special && !(name == "name" && obj.closure.is_some()),
                     )
                 }
                 Host(id) => (
@@ -2049,6 +2469,29 @@ impl<'a, H: Host> Vm<'a, H> {
             }
         }
         if let Builtin(name) = callee {
+            if name == "URL.parse" {
+                let mut input = vec![Text(
+                    self.as_string(args.first().cloned().unwrap_or(Undefined))?,
+                )];
+                if let Some(base) = args.get(1).filter(|v| **v != Undefined) {
+                    input.push(Text(self.as_string(base.clone())?))
+                }
+                return self.host.invoke(None, "URL.parse", &input);
+            }
+            if matches!(name, "parseInt" | "parseFloat") {
+                let input = self.as_string(args.first().cloned().unwrap_or(Undefined))?;
+                if name == "parseFloat" {
+                    return Ok(Number(numeric::parse_float(&input)));
+                }
+                let radix = self
+                    .primitive(args.get(1).cloned().unwrap_or(Undefined))?
+                    .number()?;
+                return Ok(Number(numeric::parse_int(&input, radix)));
+            }
+            if name == "Date.parse" {
+                let input = self.as_string(args.first().cloned().unwrap_or(Undefined))?;
+                return Ok(Number(date::parse(&input)));
+            }
             if name == "Date.now" {
                 return Ok(Number(date::now()));
             }
@@ -2240,10 +2683,7 @@ impl<'a, H: Host> Vm<'a, H> {
             if !params
                 .iter()
                 .any(|&n| matches!(self.program.nodes[n], Node::Name("arguments")))
-                && match &self.program.nodes[*body] {
-                    Node::Deferred(chunk) => chunk.arguments,
-                    _ => self.program.has_arguments,
-                }
+                && self.program.argument_users.binary_search(&function).is_ok()
             {
                 let arguments = self.list_value(args.clone());
                 self.scopes[env]
@@ -2444,19 +2884,53 @@ impl<'a, H: Host> Vm<'a, H> {
         Ok(Text("[object Object]".into()))
     }
 
+    fn as_string(&mut self, value: Value) -> Result<String> {
+        match value {
+            Object(id) => {
+                let method = self.get_js(Object(id), "toString")?;
+                if matches!(method, Undefined | Builtin("Object.toString")) {
+                    return self.default_text(id)?.text();
+                }
+                if self.callable(&method) {
+                    let result = self.call(method, vec![], value.clone())?;
+                    if !matches!(result, Object(_) | Builtin(_) | Host(_)) {
+                        return result.text();
+                    }
+                }
+                let fallback = self.get_js(value.clone(), "valueOf")?;
+                if self.callable(&fallback) {
+                    let result = self.call(fallback, vec![], value)?;
+                    if !matches!(result, Object(_) | Builtin(_) | Host(_)) {
+                        return result.text();
+                    }
+                }
+                self.raise("TypeError", "object has no primitive value")
+            }
+            Host(i) => match self.host.get(i, "toString")? {
+                Undefined => Ok("[object Object]".into()),
+                method => self.call(method, vec![], Host(i))?.text(),
+            },
+            Builtin(name) => Ok(format!(
+                "function {}() {{ [native code] }}",
+                name.rsplit(['.', ':']).next().unwrap_or("")
+            )),
+            Symbol(_) => self.raise("TypeError", "cannot convert symbol to string"),
+            _ => value.text(),
+        }
+    }
     fn primitive(&mut self, value: Value) -> Result<Value> {
         let Object(id) = value else { return Ok(value) };
         for key in ["valueOf", "toString"] {
-            match self.property(id, key) {
-                Undefined if key == "valueOf" => {
+            match self.get_js(value.clone(), key)? {
+                Undefined | Builtin("Object.valueOf") if key == "valueOf" => {
                     if let Some(ms) = self.objects[id].date {
                         return Ok(Number(ms));
                     }
-                    if let Some(v) = &self.objects[id].primitive {
+                    if let Some(v) = self.objects[id].primitive.as_deref() {
                         return Ok(v.clone());
                     }
                 }
-                Undefined => return self.default_text(id),
+                Undefined | Builtin("Object.toString") => return self.default_text(id),
                 Object(i) if self.objects[i].closure.is_some() => {
                     let result = self.call(Object(i), vec![], value.clone())?;
                     if !matches!(result, Object(_) | Builtin(_)) {
@@ -2498,6 +2972,11 @@ impl<'a, H: Host> Vm<'a, H> {
                         matches!(object,Object(i) if self.collections.get(&i).is_some_and(|c|c.kind==name)),
                     ));
                 }
+                if name == "Intl.Collator" {
+                    return Ok(Bool(
+                        matches!(object,Object(i) if self.collators.contains_key(&i)),
+                    ));
+                }
                 if name == "Array" {
                     return Ok(Bool(
                         matches!(object,Object(i) if self.objects[i].length.is_some()),
@@ -2512,7 +2991,7 @@ impl<'a, H: Host> Vm<'a, H> {
                     matches!(object,Object(i) if self.objects[i].error.is_some_and(|kind|kind==name || name=="Error") || name=="Date"&&self.objects[i].date.is_some() || name=="Function"&&self.objects[i].closure.is_some()),
                 ));
             }
-            Object(i) if self.objects[i].closure.is_some() => self.property(i, "prototype"),
+            Object(i) if self.objects[i].closure.is_some() => self.constructor_prototype(i),
             _ => return self.raise("TypeError", "invalid instanceof target"),
         };
         let Object(mut i) = object else {
@@ -2616,9 +3095,32 @@ impl<'a, H: Host> Vm<'a, H> {
             }
         }
         if !slots.is_empty() {
-            self.scopes[env].var_slots = slots;
+            self.scopes[env].var_slots = Some(Box::new(slots));
         }
         Ok(())
+    }
+    fn construct_error(&mut self, name: &'static str, values: Vec<Value>) -> Result<Value> {
+        let aggregate = name == "AggregateError";
+        let msg = match values.get(usize::from(aggregate)) {
+            None | Some(Undefined) => String::new(),
+            Some(v) => self.as_string(v.clone())?,
+        };
+        let error = self.error_value(name, &msg);
+        if let Object(id) = error {
+            if let Some(Object(opt)) = values.get(1 + usize::from(aggregate)) {
+                if self.objects[*opt].fields.contains_key("cause") {
+                    let cause = self.get_js(Object(*opt), "cause")?;
+                    self.objects[id].fields.insert("cause".into(), cause);
+                }
+            }
+            if aggregate {
+                let errors =
+                    self.iterable_values(values.first().unwrap_or(&Undefined), false, &Undefined)?;
+                let list = self.list_value(errors);
+                self.objects[id].fields.insert("errors".into(), list);
+            }
+        }
+        return Ok(error);
     }
     fn run(&mut self, id: Id, env: usize) -> Result<Value> {
         use Node as N;
@@ -2692,17 +3194,23 @@ impl<'a, H: Host> Vm<'a, H> {
                                 | "forEach"
                                 | "reduce"
                                 | "reduceRight"
+                                | "some"
+                                | "every"
+                                | "find"
+                                | "findIndex"
                                 | "filter"
                                 | "join"
                                 | "push"
                                 | "concat"
                                 | "pop"
                                 | "shift"
+                                | "splice"
                                 | "unshift"
                                 | "indexOf"
                                 | "includes"
                                 | "slice"
                                 | "toString"
+                                | "toLocaleString"
                         ) =>
                 {
                     let values = args
@@ -2710,6 +3218,13 @@ impl<'a, H: Host> Vm<'a, H> {
                         .map(|&id| self.eval(id, env))
                         .collect::<Result<_>>()?;
                     return self.array_method(&key, i, values);
+                }
+                Number(n) if key == "toLocaleString" => {
+                    let values = args
+                        .iter()
+                        .map(|&id| self.eval(id, env))
+                        .collect::<Result<Vec<_>>>()?;
+                    return self.format_decimal(n, &values);
                 }
                 Number(n) if key == "toString" => {
                     let values = args
@@ -2760,6 +3275,32 @@ impl<'a, H: Host> Vm<'a, H> {
                         .map(|&id| self.eval(id, env))
                         .collect::<Result<Vec<_>>>()?;
                     let arg = values.first().unwrap_or(&Undefined);
+                    if matches!(
+                        key.as_str(),
+                        "indexOf" | "lastIndexOf" | "includes" | "startsWith" | "endsWith"
+                    ) {
+                        return self.string_lookup(text, &key, values);
+                    }
+                    if matches!(key.as_str(), "replace" | "replaceAll") {
+                        return self.string_replace(text, values, key == "replaceAll");
+                    }
+                    if key == "search" {
+                        let pattern = match arg {
+                            Object(i) if self.regexes.contains_key(i) => arg.clone(),
+                            Undefined => self.regexp("", "")?,
+                            _ => {
+                                let src = self.as_string(arg.clone())?;
+                                self.regexp(&src, "")?
+                            }
+                        };
+                        let Object(id) = pattern else { unreachable!() };
+                        let first = self.regexes[&id]
+                            .find(text)
+                            .filter(|m| !self.property(id, "sticky").truth() || m.start() == 0);
+                        return Ok(Number(
+                            first.map_or(-1., |m| text[..m.start()].encode_utf16().count() as f64),
+                        ));
+                    }
                     if key == "match" {
                         let pattern = match arg {
                             Object(id) if self.regexes.contains_key(id) => arg.clone(),
@@ -2792,23 +3333,6 @@ impl<'a, H: Host> Vm<'a, H> {
                         });
                     }
                     return Ok(match key.as_str() {
-                        "indexOf" => {
-                            let chars = text.encode_utf16().collect::<Vec<_>>();
-                            let needle = arg.text()?.encode_utf16().collect::<Vec<_>>();
-                            let start =
-                                values.get(1).map_or(Ok(0.), Value::number)?.max(0.) as usize;
-                            let start = start.min(chars.len());
-                            if needle.is_empty() {
-                                Number(start as f64)
-                            } else {
-                                Number(
-                                    chars[start..]
-                                        .windows(needle.len())
-                                        .position(|v| v == needle)
-                                        .map_or(-1., |i| (start + i) as f64),
-                                )
-                            }
-                        }
                         "toUpperCase" => Text(text.to_uppercase()),
                         "toLowerCase" => Text(text.to_lowercase()),
                         "substr" => {
@@ -2849,7 +3373,7 @@ impl<'a, H: Host> Vm<'a, H> {
                             let units = &chars[left..right.max(left)];
                             String::from_utf16(units).map_or_else(|_| Units(units.to_vec()), Text)
                         }
-                        "toString" | "valueOf" => receiver.clone(),
+                        "toString" | "toLocaleString" | "valueOf" => receiver.clone(),
                         "concat" => {
                             let mut output = text.clone();
                             for x in values {
@@ -2889,9 +3413,6 @@ impl<'a, H: Host> Vm<'a, H> {
                             }
                         }
                         "trim" => Text(text.trim().to_owned()),
-                        "includes" => Bool(text.contains(&arg.text()?)),
-                        "startsWith" => Bool(text.starts_with(&arg.text()?)),
-                        "endsWith" => Bool(text.ends_with(&arg.text()?)),
                         "split" => {
                             let parts = match arg {
                                 Undefined => vec![text.clone()],
@@ -2969,7 +3490,9 @@ impl<'a, H: Host> Vm<'a, H> {
                 }
                 Builtin("Symbol") if key == "for" => Builtin("Symbol.for"),
                 Builtin("Symbol") if key == "keyFor" => Builtin("Symbol.keyFor"),
-                Bool(_) | Symbol(_) | Builtin(_) if key == "toString" => {
+                Bool(_) | Symbol(_) | Builtin(_)
+                    if matches!(key.as_str(), "toString" | "toLocaleString") =>
+                {
                     Builtin("primitive.toString")
                 }
                 Builtin("Boolean") if key == "toString" => Builtin("toString"),
@@ -2983,8 +3506,10 @@ impl<'a, H: Host> Vm<'a, H> {
                 Builtin("Object") if key == "getPrototypeOf" => Builtin("Object.getPrototypeOf"),
                 Builtin("Object") if key == "setPrototypeOf" => Builtin("Object.setPrototypeOf"),
                 Builtin("Object") if key == "assign" => Builtin("Object.assign"),
+                Builtin("Object") if key == "fromEntries" => Builtin("Object.fromEntries"),
                 Builtin("Object") if key == "entries" => Builtin("Object.entries"),
                 Builtin("Object") if key == "values" => Builtin("Object.values"),
+                Builtin("Object") if key == "hasOwn" => Builtin("Object.hasOwn"),
                 Builtin("Object") if key == "keys" => Builtin("Object.keys"),
                 Builtin("Reflect") if key == "ownKeys" => Builtin("Reflect.ownKeys"),
                 Builtin("Object") if key == "getOwnPropertyNames" => {
@@ -2992,6 +3517,9 @@ impl<'a, H: Host> Vm<'a, H> {
                 }
                 Builtin("Object") if key == "getOwnPropertySymbols" => {
                     Builtin("Object.getOwnPropertySymbols")
+                }
+                Builtin("Object") if key == "getOwnPropertyDescriptors" => {
+                    Builtin("Object.getOwnPropertyDescriptors")
                 }
                 Builtin("Object") if key == "getOwnPropertyDescriptor" => {
                     Builtin("Object.getOwnPropertyDescriptor")
@@ -3008,6 +3536,8 @@ impl<'a, H: Host> Vm<'a, H> {
                 Builtin("Object") if key == "freeze" => Builtin("Object.freeze"),
                 Builtin("String") if key == "fromCharCode" => Builtin("String.fromCharCode"),
                 Builtin("String") if key == "fromCodePoint" => Builtin("String.fromCodePoint"),
+                Builtin("Number") if key == "parseInt" => Builtin("parseInt"),
+                Builtin("Number") if key == "parseFloat" => Builtin("parseFloat"),
                 Builtin("Number") if key == "isNaN" => Builtin("Number.isNaN"),
                 Builtin("Number") if key == "isFinite" => Builtin("Number.isFinite"),
                 Builtin("Number") if key == "isInteger" => Builtin("Number.isInteger"),
@@ -3022,7 +3552,14 @@ impl<'a, H: Host> Vm<'a, H> {
                     _ => Undefined,
                 },
                 Builtin("new:MediaSource") if key == "isTypeSupported" => Builtin("web:supports"),
+                Builtin("Date") if key == "parse" => Builtin("Date.parse"),
                 Builtin("Date") if key == "now" => Builtin("Date.now"),
+                Builtin("new:URL") if key == "parse" => Builtin("URL.parse"),
+                Builtin("Intl") => match key.as_str() {
+                    "Collator" => Builtin("Intl.Collator"),
+                    "getCanonicalLocales" => Builtin("Intl.canonical"),
+                    _ => Undefined,
+                },
                 Builtin("Math") => Self::math_member(&key),
                 _ => Undefined,
             };
@@ -3040,22 +3577,28 @@ impl<'a, H: Host> Vm<'a, H> {
         for &id in args {
             if let N::Spread(source) = self.program.nodes[id] {
                 let value = self.eval(source, env)?;
-                let len = match value {
-                    Object(i) => self.objects[i].length.ok_or("invalid iterable")? as usize,
-                    Host(i) => self.host.get(i, "length")?.number()? as usize,
-                    _ => return self.raise("TypeError", "expected iterable"),
-                };
-                if values.len().saturating_add(len) > 65535 {
+                // Dense spreads use the argument budget directly. Promise
+                // iteration has a smaller cap on eagerly retained items.
+                if let Object(i) = value {
+                    if let Some(len) = self.objects[i].length {
+                        if self.get_js(value.clone(), &Symbol(0).key()?)? == Builtin("Array.values")
+                        {
+                            if values.len() + len as usize > 65535 {
+                                return Err("EngineError VM stack: argument limit".into());
+                            }
+                            values.reserve(len as usize);
+                            for index in 0..len {
+                                values.push(self.get_js(value.clone(), &index.to_string())?);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let spread = self.iterable_values(&value, false, &Undefined)?;
+                if values.len().saturating_add(spread.len()) > 65535 {
                     return Err("EngineError VM stack: argument limit".into());
                 }
-                for index in 0..len {
-                    let key = index.to_string();
-                    values.push(match value {
-                        Object(i) => self.property(i, &key),
-                        Host(i) => self.host.get(i, &key)?,
-                        _ => unreachable!(),
-                    });
-                }
+                values.extend(spread);
             } else {
                 values.push(self.eval(id, env)?)
             }
@@ -3078,7 +3621,7 @@ impl<'a, H: Host> Vm<'a, H> {
             }
             return self.construct_collection(kind, values.first());
         }
-        if function == Builtin("RegExp") {
+        if matches!(function, Builtin("RegExp" | "Intl.Collator")) {
             return self.call(function, values, receiver);
         }
         if function == Builtin("Symbol") && matches!(node, N::Construct(..)) {
@@ -3138,7 +3681,7 @@ impl<'a, H: Host> Vm<'a, H> {
                 [] => date::now(),
                 [Object(i)] if self.objects[*i].date.is_some() => self.objects[*i].date.unwrap(),
                 [v] => match self.primitive(v.clone())? {
-                    Text(_) => return Err("string date parsing unsupported".into()),
+                    Text(input) => date::parse(&input),
                     n => date::clip(n.number()?),
                 },
                 _ => return Err("multi-argument Date unsupported".into()),
@@ -3283,23 +3826,12 @@ impl<'a, H: Host> Vm<'a, H> {
                 return self.host.invoke(None, operation, &values);
             }
         }
-        if let Builtin(name @ ("RangeError" | "TypeError" | "ReferenceError" | "Error")) = function
+        if let Builtin(
+            name @ ("AggregateError" | "URIError" | "SyntaxError" | "EvalError" | "RangeError"
+            | "TypeError" | "ReferenceError" | "Error"),
+        ) = function
         {
-            let message = if let Some(v) = values.first() {
-                v.text()?
-            } else {
-                String::new()
-            };
-            let prototype = Some(self.error_prototype(name));
-            return Ok(self.object(ObjectData {
-                fields: IndexMap::from([
-                    ("name".into(), Text(name.into())),
-                    ("message".into(), Text(message)),
-                ]),
-                prototype,
-                error: Some(name),
-                ..Default::default()
-            }));
+            return self.construct_error(name, values);
         }
         if function == Builtin("Promise") {
             if !matches!(node, N::Construct(..)) {
@@ -3325,7 +3857,7 @@ impl<'a, H: Host> Vm<'a, H> {
                 Some(o @ Object(_)) => Ok(o.clone()),
                 None | Some(Undefined | Null) => Ok(self.object(Default::default())),
                 Some(v) => Ok(self.object(ObjectData {
-                    primitive: Some(v.clone()),
+                    primitive: Some(Box::new(v.clone())),
                     ..Default::default()
                 })),
             };
@@ -3334,7 +3866,7 @@ impl<'a, H: Host> Vm<'a, H> {
             if let Builtin(name @ ("Number" | "String" | "Boolean")) = function {
                 let primitive = builtin(name, &values)?;
                 return Ok(self.object(ObjectData {
-                    primitive: Some(primitive),
+                    primitive: Some(Box::new(primitive)),
                     ..Default::default()
                 }));
             }
@@ -3349,7 +3881,7 @@ impl<'a, H: Host> Vm<'a, H> {
                 }
             }
             let prototype = match function {
-                Object(i) => match self.property(i, "prototype") {
+                Object(i) => match self.constructor_prototype(i) {
                     Object(proto) => Some(proto),
                     _ => None,
                 },
@@ -3507,13 +4039,8 @@ impl<'a, H: Host> Vm<'a, H> {
             N::Setter(_) => return Err("invalid setter".into()),
             N::Function(..) | N::Arrow(..) | N::Async(..) | N::AsyncGenerator(..) => {
                 self.captures += 1;
-                let mut fields = IndexMap::new();
-                if matches!(node, N::Function(..)) {
-                    let proto = self.object(Default::default());
-                    fields.insert("prototype".into(), proto);
-                }
                 self.object(ObjectData {
-                    fields,
+                    constructor_prototype: matches!(node, N::Function(..)),
                     script: Some(self.program),
                     closure: Some((id, env)),
                     ..Default::default()
@@ -3575,11 +4102,10 @@ impl<'a, H: Host> Vm<'a, H> {
                         name @ ("Function" | "Array" | "RegExp" | "Number" | "String" | "Boolean"
                         | "Date"),
                     ) if key == "prototype" => self.native_prototype(name),
-                    Builtin(name @ ("TypeError" | "RangeError" | "ReferenceError" | "Error"))
-                        if key == "prototype" =>
-                    {
-                        Object(self.error_prototype(name))
-                    }
+                    Builtin(
+                        name @ ("AggregateError" | "SyntaxError" | "URIError" | "EvalError"
+                        | "TypeError" | "RangeError" | "ReferenceError" | "Error"),
+                    ) if key == "prototype" => Object(self.error_prototype(name)),
                     Builtin(kind @ ("Set" | "Map" | "WeakSet" | "WeakMap"))
                         if key == "prototype" =>
                     {
@@ -3587,6 +4113,14 @@ impl<'a, H: Host> Vm<'a, H> {
                     }
                     Builtin("Object") if key == "prototype" => self.object_prototype(),
                     Builtin("new:ArrayBuffer") if key == "isView" => Builtin("ArrayBuffer.isView"),
+                    Builtin("Date") if key == "parse" => Builtin("Date.parse"),
+                    Builtin("Date") if key == "now" => Builtin("Date.now"),
+                    Builtin("new:URL") if key == "parse" => Builtin("URL.parse"),
+                    Builtin("JSON") => match key.as_str() {
+                        "parse" => Builtin("JSON.parse"),
+                        "stringify" => Builtin("JSON.stringify"),
+                        _ => Undefined,
+                    },
                     Builtin("Array") if key == "isArray" => Builtin("Array.isArray"),
                     Builtin("Array") if key == "from" => Builtin("Promise.arrayFrom"),
                     Builtin("Object") if key == "seal" => Builtin("Object.seal"),
@@ -3600,8 +4134,10 @@ impl<'a, H: Host> Vm<'a, H> {
                         Builtin("Object.setPrototypeOf")
                     }
                     Builtin("Object") if key == "assign" => Builtin("Object.assign"),
+                    Builtin("Object") if key == "fromEntries" => Builtin("Object.fromEntries"),
                     Builtin("Object") if key == "entries" => Builtin("Object.entries"),
                     Builtin("Object") if key == "values" => Builtin("Object.values"),
+                    Builtin("Object") if key == "hasOwn" => Builtin("Object.hasOwn"),
                     Builtin("Object") if key == "keys" => Builtin("Object.keys"),
                     Builtin("Reflect") if key == "ownKeys" => Builtin("Reflect.ownKeys"),
                     Builtin("Object") if key == "getOwnPropertyNames" => {
@@ -3609,6 +4145,9 @@ impl<'a, H: Host> Vm<'a, H> {
                     }
                     Builtin("Object") if key == "getOwnPropertySymbols" => {
                         Builtin("Object.getOwnPropertySymbols")
+                    }
+                    Builtin("Object") if key == "getOwnPropertyDescriptors" => {
+                        Builtin("Object.getOwnPropertyDescriptors")
                     }
                     Builtin("Object") if key == "getOwnPropertyDescriptor" => {
                         Builtin("Object.getOwnPropertyDescriptor")
@@ -3633,7 +4172,14 @@ impl<'a, H: Host> Vm<'a, H> {
                     Builtin("String") if key == "raw" => Builtin("String.raw"),
                     Builtin("String") if key == "fromCharCode" => Builtin("String.fromCharCode"),
                     Builtin("String") if key == "fromCodePoint" => Builtin("String.fromCodePoint"),
+                    Builtin("Intl") => match key.as_str() {
+                        "Collator" => Builtin("Intl.Collator"),
+                        "getCanonicalLocales" => Builtin("Intl.canonical"),
+                        _ => Undefined,
+                    },
                     Builtin("Math") => Self::math_member(&key),
+                    Builtin("Number") if key == "parseInt" => Builtin("parseInt"),
+                    Builtin("Number") if key == "parseFloat" => Builtin("parseFloat"),
                     Builtin("Number") if key == "isNaN" => Builtin("Number.isNaN"),
                     Builtin("Number") if key == "isFinite" => Builtin("Number.isFinite"),
                     Builtin("Number") if key == "isInteger" => Builtin("Number.isInteger"),
@@ -3675,35 +4221,30 @@ impl<'a, H: Host> Vm<'a, H> {
                     .iter()
                     .any(|&v| matches!(self.program.nodes[v], N::Spread(_)))
                 {
-                    let mut items = Vec::new();
+                    let mut data = ObjectData::default();
+                    let mut index = 0u32;
                     for &id in values {
-                        if let N::Spread(base) = self.program.nodes[id] {
-                            let source = self.eval(base, env)?;
-                            let len = match source {
-                                Object(i) => self.objects[i].length.ok_or("not iterable")? as usize,
-                                Host(i) => self.host.get(i, "length")?.number()? as usize,
-                                Text(ref s) => {
-                                    items.extend(s.chars().map(|c| Text(c.to_string())));
-                                    continue;
+                        match self.program.nodes[id] {
+                            N::Spread(base) => {
+                                let source = self.eval(base, env)?;
+                                let values = self.iterable_values(&source, false, &Undefined)?;
+                                if index as usize + values.len() > 100000 {
+                                    return Err("spread limit".into());
                                 }
-                                _ => return self.raise("TypeError", "not iterable"),
-                            };
-                            if items.len().saturating_add(len) > 100000 {
-                                return Err("spread limit".into());
+                                for value in values {
+                                    data.fields.insert(index.to_string(), value);
+                                    index += 1;
+                                }
                             }
-                            for k in 0..len {
-                                let key = k.to_string();
-                                items.push(match source {
-                                    Object(i) => self.property(i, &key),
-                                    Host(i) => self.host.get(i, &key)?,
-                                    _ => unreachable!(),
-                                });
+                            N::Empty => index += 1,
+                            _ => {
+                                data.fields.insert(index.to_string(), self.eval(id, env)?);
+                                index += 1;
                             }
-                        } else {
-                            items.push(self.eval(id, env)?)
                         }
                     }
-                    return Ok(self.list_value(items));
+                    data.length = Some(index);
+                    return Ok(self.object(data));
                 }
 
                 let mut obj = ObjectData {
@@ -3711,7 +4252,9 @@ impl<'a, H: Host> Vm<'a, H> {
                     ..Default::default()
                 };
                 for (i, &v) in values.iter().enumerate() {
-                    obj.fields.insert(i.to_string(), self.eval(v, env)?);
+                    if !matches!(self.program.nodes[v], N::Empty) {
+                        obj.fields.insert(i.to_string(), self.eval(v, env)?);
+                    }
                 }
                 self.object(obj)
             }
@@ -3830,12 +4373,13 @@ impl<'a, H: Host> Vm<'a, H> {
                 }
                 if *op == "in" {
                     let right = self.eval(*right, env)?;
-                    let key = a.text()?;
+                    let key = a.key()?;
                     return match right {
                         Object(mut i) => {
                             loop {
                                 let data = &self.objects[i];
                                 if data.fields.contains_key(&key)
+                                    || key == "prototype" && data.constructor_prototype
                                     || key == "length" && data.length.is_some()
                                 {
                                     return Ok(Bool(true));
@@ -3904,6 +4448,9 @@ impl<'a, H: Host> Vm<'a, H> {
                         Place::Field(id, k)
                             if !self.objects[id].sealed && !self.objects[id].frozen =>
                         {
+                            if k == "prototype" && self.objects[id].constructor_prototype {
+                                return Ok(Bool(false));
+                            }
                             self.objects[id].fields.shift_remove(&k);
                             self.accessors.remove(&(Some(id), 0, k));
                             Bool(true)
@@ -3947,8 +4494,9 @@ impl<'a, H: Host> Vm<'a, H> {
                             BigInt(_) => "bigint",
                             Bool(_) => "boolean",
                             Text(_) | Units(_) => "string",
+                            Builtin("Intl" | "JSON" | "Math") => "object",
                             Builtin(_) => "function",
-                            Object(i) if self.objects[i].closure.is_some() => "function",
+                            Object(i) if self.callable(&Object(i)) => "function",
                             _ => "object",
                         }
                         .into(),
@@ -4102,7 +4650,11 @@ impl<'a, H: Host> Vm<'a, H> {
                     if scope == 0 && matches!(*kind, "var" | "function") {
                         self.window_vars.insert(name);
                     }
-                    if let Some(&slot) = self.scopes[scope].var_slots.get(name) {
+                    if let Some(&slot) = self.scopes[scope]
+                        .var_slots
+                        .as_ref()
+                        .and_then(|slots| slots.get(name))
+                    {
                         let binding = &mut self.scopes[scope].bindings[slot];
                         if matches!(*kind, "var" | "function") && !binding.2 {
                             if initializer.is_some() {
@@ -4111,11 +4663,17 @@ impl<'a, H: Host> Vm<'a, H> {
                             continue;
                         }
                     }
-                    if self.scopes[scope].module_root {
+                    if self.scopes[scope].module.is_some() {
                         if let Some(pos) =
                             self.scopes[scope].bindings.iter().position(|b| b.0 == name)
                         {
-                            if self.scopes[scope].uninitialized.remove(&pos) {
+                            if self.scopes[scope]
+                                .module
+                                .as_mut()
+                                .unwrap()
+                                .uninitialized
+                                .remove(&pos)
+                            {
                                 self.scopes[scope].bindings[pos].1 = value;
                                 continue;
                             }
@@ -4157,7 +4715,7 @@ impl<'a, H: Host> Vm<'a, H> {
                 // must not redeclare hoisted functions when it resumes.
                 let pc = self.frame_pc();
                 let start = pc.saturating_sub(1);
-                let hoisted = id == self.program.root && self.scopes[env].module_root;
+                let hoisted = id == self.program.root && self.scopes[env].module.is_some();
                 if pc == 0 && !hoisted && self.scopes[env].function && id == self.program.root {
                     self.declare_vars(id, env)?;
                 }

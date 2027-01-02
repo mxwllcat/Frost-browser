@@ -1371,18 +1371,20 @@ impl Host for Dom {
                 }
                 Undefined
             }
-            "URL" => {
+            "URL" | "URL.parse" => {
                 let text = arg(args, 0)?;
-                let url = if args.len() > 1 {
-                    let base = match &args[1] {
-                        Host(key) if *key < STYLE => self.link(*key).ok_or("invalid base")?,
-                        v => Url::parse(&v.text()?).map_err(|e| e.to_string())?,
-                    };
-                    base.join(&text)
-                } else {
-                    Url::parse(&text)
-                }
-                .map_err(|e| e.to_string())?;
+                let parsed = match args.get(1) {
+                    None | Some(Undefined) => Url::parse(&text),
+                    Some(Host(key)) if *key < STYLE => {
+                        self.link(*key).ok_or("invalid base")?.join(&text)
+                    }
+                    Some(base) => Url::parse(&base.text()?).and_then(|base| base.join(&text)),
+                };
+                let url = match parsed {
+                    Ok(url) => url,
+                    Err(_) if name == "URL.parse" => return Ok(Null),
+                    Err(e) => return Err(e.to_string()),
+                };
                 let id = self.create("#url", "")?;
                 self.node_mut(id)
                     .attrs

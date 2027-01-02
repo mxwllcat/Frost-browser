@@ -24,7 +24,6 @@ pub(crate) struct Deferred<'a> {
     module: bool,
     asynchronous: bool,
     generator: bool,
-    pub arguments: bool,
 }
 impl<'a> Deferred<'a> {
     pub fn parse(&self, limit: usize) -> Result<Program<'a>> {
@@ -67,8 +66,8 @@ pub(crate) enum Node<'a> {
     DoWhile(Id, Id),
     Member(Id, Id),
     Construct(Id, Vec<Id>),
-    Arrow(Vec<Id>, Id),
-    Function(Vec<Id>, Option<&'a str>, Id, std::ops::Range<usize>),
+    Arrow(Box<[Id]>, Id),
+    Function(Box<[Id]>, Option<&'a str>, Id, std::ops::Range<usize>),
     Async(Id),
     Getter(Id),
     Setter(Id),
@@ -103,8 +102,9 @@ pub struct Import<'a> {
 }
 
 pub struct Program<'a> {
+    /// Only these functions can reference their implicit arguments object.
+    pub(crate) argument_users: Vec<Id>,
     /// Peak live syntax nodes, including temporary nodes of deferred bodies.
-    pub(crate) has_arguments: bool,
     pub peak_nodes: usize,
     pub imports: Vec<Import<'a>>,
     pub(crate) exports: Vec<(&'a str, &'a str)>,
@@ -135,6 +135,8 @@ struct Parser<'a> {
     generator: bool,
     newline: bool,
     last_end: usize,
+    last_arguments: Option<usize>,
+    argument_users: Vec<Id>,
     max_nodes: usize,
     peak_nodes: usize,
 }
@@ -185,6 +187,8 @@ impl<'a> Parser<'a> {
             generator: false,
             newline: false,
             last_end: 0,
+            last_arguments: None,
+            argument_users: vec![],
             max_nodes,
             peak_nodes: 0,
         }
@@ -192,10 +196,7 @@ impl<'a> Parser<'a> {
     fn finish(mut self, root: Id) -> Program<'a> {
         self.nodes.shrink_to_fit();
         Program {
-            has_arguments: self
-                .nodes
-                .iter()
-                .any(|n| matches!(n, Node::Name("arguments"))),
+            argument_users: self.argument_users,
             peak_nodes: self.peak_nodes,
             imports: self.imports,
             strict_bodies: self.strict_bodies,
@@ -221,6 +222,11 @@ impl<'a> Parser<'a> {
         }
         let prev = self.token;
         let end = self.lexer.offset();
+        // Track the last reference in lexer order. An arrow inherits the
+        // surrounding arguments binding, including in deferred bodies.
+        if prev == "arguments" || prev.starts_with("\\u") {
+            self.last_arguments = Some(end)
+        }
         self.last_end = end;
         self.token = self.lexer.next()?;
         self.newline = self.lexer.has_line_break(end, self.token.len());
@@ -295,6 +301,9 @@ impl<'a> Parser<'a> {
         {
             let strict = self.strict_bodies.last() == Some(&self.nodes.len());
             self.nodes.truncate(mark);
+            while self.argument_users.last().is_some_and(|&id| id >= mark) {
+                self.argument_users.pop();
+            }
             self.strict_bodies.truncate(strict_mark);
             if strict {
                 self.strict_bodies.push(mark)
@@ -306,7 +315,6 @@ impl<'a> Parser<'a> {
                 module: self.module,
                 asynchronous: self.asynchronous,
                 generator: self.generator,
-                arguments: chunk.contains("arguments"),
             }))));
         }
         self.expect(end)?;
@@ -741,7 +749,7 @@ impl<'a> Parser<'a> {
             self.add(Node::Return(Some(value)))
         };
         self.asynchronous = previous;
-        let function = self.add(Node::Arrow(params, body));
+        let function = self.add(Node::Arrow(params.into_boxed_slice(), body));
         Ok(if asynchronous {
             self.add(Node::Async(function))
         } else {
@@ -841,7 +849,12 @@ impl<'a> Parser<'a> {
         let implicit = constructor.is_none();
         let constructor = constructor.unwrap_or_else(|| {
             let body = self.add(Node::Block(vec![]));
-            self.add(Node::Function(vec![], None, body, start..self.last_end))
+            self.add(Node::Function(
+                Box::default(),
+                None,
+                body,
+                start..self.last_end,
+            ))
         });
         Ok(self.add(Node::Class(Box::new(Class {
             name,
@@ -887,7 +900,15 @@ impl<'a> Parser<'a> {
         let body = self.list("}", true)?;
         self.functions -= 1;
         self.asynchronous = previous;
-        let function = self.add(Node::Function(args, rest, body, start..self.last_end));
+        if self.last_arguments.is_some_and(|end| end > start) {
+            self.argument_users.push(self.nodes.len());
+        }
+        let function = self.add(Node::Function(
+            args.into_boxed_slice(),
+            rest,
+            body,
+            start..self.last_end,
+        ));
         self.generator = saved;
         Ok(if generator {
             self.add(Node::AsyncGenerator(function))

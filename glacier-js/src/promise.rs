@@ -704,7 +704,9 @@ impl<'a, H: Host> Vm<'a, H> {
         let mut iterator = None;
         let mut chars = None;
         let limit = match (source, method) {
-            (Object(id), Undefined) if self.objects[*id].length.is_some() => {
+            (Object(id), Undefined | Builtin("Array.values"))
+                if self.objects[*id].length.is_some() =>
+            {
                 self.objects[*id].length.unwrap() as usize
             }
             (Object(id), Null | Undefined) if array => {
@@ -745,7 +747,11 @@ impl<'a, H: Host> Vm<'a, H> {
             } else if let Some(chars) = &mut chars {
                 Text(chars.next().unwrap().to_string())
             } else {
-                self.get_js(source.clone(), &index.to_string())?
+                self.read(&match source {
+                    Object(id) => Place::Field(*id, index.to_string()),
+                    Host(i) => Place::Native(*i, index.to_string()),
+                    _ => unreachable!(),
+                })?
             };
             if index >= 4096 {
                 return Err("iteration limit".into());
@@ -900,15 +906,10 @@ impl<'a, H: Host> Vm<'a, H> {
     fn finish_group(&mut self, id: usize, mode: GroupMode, values: Vec<Value>) -> Result<()> {
         let list = self.list_value(values);
         if matches!(mode, GroupMode::Any) {
-            let error = self.object(ObjectData {
-                fields: IndexMap::from([
-                    ("name".into(), Text("AggregateError".into())),
-                    ("message".into(), Text("All promises were rejected".into())),
-                    ("errors".into(), list),
-                ]),
-                error: Some("AggregateError"),
-                ..Default::default()
-            });
+            let error = self.error_value("AggregateError", "All promises were rejected");
+            if let Object(i) = error {
+                self.objects[i].fields.insert("errors".into(), list);
+            }
             self.settle(id, true, error)
         } else {
             self.settle(id, false, list)

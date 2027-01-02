@@ -95,3 +95,100 @@ pub fn format(ms: f64, iso: bool) -> Result<crate::Value> {
         "{week} {month} {day:02} {year} {time} GMT+0000 (Coordinated Universal Time)"
     )))
 }
+
+// The realm uses UTC for both zoneless date-times and calendar dates.
+fn timestamp(year: i64, month: i64, day: i64, time: i64) -> f64 {
+    let leap = year_start(year + 1) - year_start(year) == 366;
+    let before = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][(month - 1) as usize];
+    let days =
+        year_start(year) - year_start(1970) + before + i64::from(leap && month > 2) + day - 1;
+    clip(days as f64 * 86400000. + time as f64)
+}
+
+fn digits(s: &mut &str, count: usize) -> Option<i64> {
+    let part = s.get(..count)?;
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    *s = &s[count..];
+    part.parse().ok()
+}
+
+fn clock_pair(s: &mut &str) -> Option<(i64, i64)> {
+    let h = digits(s, 2)?;
+    *s = s.strip_prefix(':')?;
+    let m = digits(s, 2)?;
+    (m < 60).then_some((h, m))
+}
+
+fn iso(mut s: &str) -> Option<f64> {
+    let year = if s.starts_with(['-', '+']) {
+        let negative = s.starts_with('-');
+        s = &s[1..];
+        let y = digits(&mut s, 6)?;
+        if negative && y == 0 {
+            return None;
+        }
+        if negative {
+            -y
+        } else {
+            y
+        }
+    } else {
+        digits(&mut s, 4)?
+    };
+    let mut month = 1;
+    let mut day = 1;
+    if let Some(after) = s.strip_prefix('-') {
+        s = after;
+        month = digits(&mut s, 2)?;
+        if let Some(after) = s.strip_prefix('-') {
+            s = after;
+            day = digits(&mut s, 2)?;
+        }
+    }
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut time = 0;
+    if let Some(after) = s.strip_prefix('T') {
+        s = after;
+        let (h, m) = clock_pair(&mut s)?;
+        let mut sec = 0;
+        let mut ms = 0;
+        if let Some(after) = s.strip_prefix(':') {
+            s = after;
+            sec = digits(&mut s, 2)?;
+            if let Some(after) = s.strip_prefix('.') {
+                let n = after.bytes().take_while(u8::is_ascii_digit).count();
+                if n == 0 {
+                    return None;
+                }
+                s = after;
+                let width = n.min(3);
+                ms = digits(&mut s, width)? * 10i64.pow(3 - width as u32);
+                s = &after[n..];
+            }
+        }
+        if h > 24 || sec > 59 || h == 24 && (m + sec + ms != 0) {
+            return None;
+        }
+        time = ((h * 60 + m) * 60 + sec) * 1000 + ms;
+        if s.starts_with(['+', '-']) {
+            let sign = if s.starts_with('-') { -1 } else { 1 };
+            s = &s[1..];
+            let (zh, zm) = clock_pair(&mut s)?;
+            if zh > 23 {
+                return None;
+            }
+            time -= sign * (zh * 60 + zm) * 60000;
+        } else if s == "Z" {
+            s = ""
+        }
+    }
+    s.is_empty().then(|| timestamp(year, month, day, time))
+}
+
+pub fn parse(input: &str) -> f64 {
+    iso(input.trim()).unwrap_or(f64::NAN)
+}

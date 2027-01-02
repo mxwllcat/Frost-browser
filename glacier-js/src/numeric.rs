@@ -178,3 +178,78 @@ impl<H: Host> Vm<'_, H> {
         }
     }
 }
+
+// Prefix parsers stop at the first invalid digit. Number(), in contrast,
+// requires the entire input to be a valid numeric string.
+pub(super) fn parse_int(input: &str, radix: f64) -> f64 {
+    let mut rest = input.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let sign = if rest.starts_with('-') { -1. } else { 1. };
+    if rest.starts_with(['-', '+']) {
+        rest = &rest[1..]
+    }
+    let mut base = radix.trunc().rem_euclid(4294967296.) as u32;
+    if base == 0 || base == 16 {
+        if rest.starts_with("0x") || rest.starts_with("0X") {
+            rest = &rest[2..];
+            base = 16
+        } else if base == 0 {
+            base = 10
+        }
+    }
+    if !(2..=36).contains(&base) {
+        return f64::NAN;
+    }
+    let mut value = 0.;
+    let mut seen = false;
+    for c in rest.chars() {
+        let Some(n) = c.to_digit(base) else { break };
+        seen = true;
+        value = value * base as f64 + n as f64;
+    }
+    if seen {
+        sign * value
+    } else {
+        f64::NAN
+    }
+}
+
+pub(super) fn parse_float(input: &str) -> f64 {
+    let s = input.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let bytes = s.as_bytes();
+    let mut i = usize::from(s.starts_with(['+', '-']));
+    if s[i..].starts_with("Infinity") {
+        return if s.starts_with('-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1
+        }
+    }
+    if i == start {
+        return f64::NAN;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let exponent = i;
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1
+        }
+        let digits = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1
+        }
+        if i == digits {
+            i = exponent
+        }
+    }
+    s[..i].parse().unwrap_or(f64::NAN)
+}

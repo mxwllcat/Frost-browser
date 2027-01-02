@@ -11,3 +11,7 @@ strip = true
 regress = "0.12"
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = "2"
+icu_collator = "2.4"
+icu_decimal = "2.4"
+fixed_decimal = "0.7"
+icu_locale_core = "2.4"
